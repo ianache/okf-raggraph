@@ -67,7 +67,7 @@ class Neo4jMemoryAgent:
 
     def retrieve_context(self, query: str, top_k: int = 5) -> list[dict[str, Any]]:
         cypher = """
-        CALL db.index.fulltext.queryNodes('episode_content', $query) YIELD node AS e
+        CALL db.index.fulltext.queryNodes('episode_content', $search_query) YIELD node AS e
         OPTIONAL MATCH (e)-[:RELATES_TO]->(c:Concept)
         WITH e, coalesce(max(c.globalRelevance), 0.0) AS relevance
         WITH e, relevance,
@@ -79,6 +79,6 @@ class Neo4jMemoryAgent:
         """
         with self._driver.session() as session:
             result = session.run(
-                cypher, parameters={"query": query, "decay_lambda": self.settings.salience_lambda, "top_k": top_k}
+                cypher, search_query=query, decay_lambda=self.settings.salience_lambda, top_k=top_k
             )
             return [dict(record) for record in result]

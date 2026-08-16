@@ -68,6 +68,6 @@ def test_retrieve_context_runs_hybrid_query_and_parses_results(fake_driver):
     query_text, params = fake_driver.session_obj.queries[-1]
     assert "db.index.fulltext.queryNodes" in query_text
     assert "coalesce" in query_text
-    assert params["query"] == "matched"
+    assert params["search_query"] == "matched"
     assert params["top_k"] == 5
     assert params["decay_lambda"] == settings.salience_lambda
