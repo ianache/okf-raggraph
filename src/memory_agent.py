@@ -50,3 +50,17 @@ class Neo4jMemoryAgent:
                 "CREATE FULLTEXT INDEX episode_content IF NOT EXISTS "
                 "FOR (e:Episode) ON EACH [e.content]"
             )
+
+    def add_episode_async(self, content: str, concepts: list[str] | None = None) -> str:
+        if not content or not content.strip():
+            raise ValueError("content must be a non-empty string")
+        episode_id = f"ep-{time.time_ns()}"
+        episode = Episode(
+            id=episode_id,
+            content=content,
+            timestamp=datetime.now(timezone.utc).isoformat(),
+            s0=self.settings.salience_s0,
+            concepts=concepts or [],
+        )
+        self.write_queue.put_nowait(episode)
+        return episode_id
