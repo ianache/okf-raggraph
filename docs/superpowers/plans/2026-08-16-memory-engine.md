@@ -1249,6 +1249,17 @@ Expected: FAIL with `ModuleNotFoundError: No module named 'src.mcp_server'`
 # src/mcp_server.py
 from __future__ import annotations
 
+import sys
+from pathlib import Path
+
+# Allow `from src.X import Y` to resolve both when this file is run
+# directly (`python src/mcp_server.py`, per the PRD's literal command —
+# a direct script run only puts this file's own directory on sys.path,
+# not the repo root) and when imported normally as `src.mcp_server`
+# under pytest (where the repo root is already on sys.path via
+# pyproject.toml's `pythonpath = ["."]`, making this a harmless no-op).
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
 from typing import Any
 
 from mcp.server.fastmcp import FastMCP
@@ -1452,6 +1463,14 @@ Expected: FAIL with `ModuleNotFoundError: No module named 'src.cli'`
 ```python
 # src/cli.py
 from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+# See src/mcp_server.py for why this is here: makes `from src.X import Y`
+# resolve when this file is run directly as `python src/cli.py` (the
+# PRD's literal command), not only when imported as `src.cli` under pytest.
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import queue
 
