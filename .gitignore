@@ -9,3 +9,4 @@ htmlcov/
 failed_episodes_dlq.jsonl
 .ruff_cache/
 uv.lock.bak
+.superpowers/
