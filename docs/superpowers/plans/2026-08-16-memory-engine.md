@@ -469,7 +469,7 @@ def test_retrieve_context_runs_hybrid_query_and_parses_results(fake_driver):
     query_text, params = fake_driver.session_obj.queries[-1]
     assert "db.index.fulltext.queryNodes" in query_text
     assert "coalesce" in query_text
-    assert params["query"] == "matched"
+    assert params["search_query"] == "matched"
     assert params["top_k"] == 5
     assert params["decay_lambda"] == settings.salience_lambda
 ```
@@ -485,7 +485,7 @@ Expected: FAIL with `AttributeError: 'Neo4jMemoryAgent' object has no attribute 
 # src/memory_agent.py (add method to Neo4jMemoryAgent)
     def retrieve_context(self, query: str, top_k: int = 5) -> list[dict[str, Any]]:
         cypher = """
-        CALL db.index.fulltext.queryNodes('episode_content', $query) YIELD node AS e
+        CALL db.index.fulltext.queryNodes('episode_content', $search_query) YIELD node AS e
         OPTIONAL MATCH (e)-[:RELATES_TO]->(c:Concept)
         WITH e, coalesce(max(c.globalRelevance), 0.0) AS relevance
         WITH e, relevance,
@@ -497,10 +497,12 @@ Expected: FAIL with `AttributeError: 'Neo4jMemoryAgent' object has no attribute 
         """
         with self._driver.session() as session:
             result = session.run(
-                cypher, query=query, decay_lambda=self.settings.salience_lambda, top_k=top_k
+                cypher, search_query=query, decay_lambda=self.settings.salience_lambda, top_k=top_k
             )
             return [dict(record) for record in result]
 ```
+
+**Ruling note (added after implementation):** the original snippet above passed `query=query` as a bound Cypher parameter into `session.run(cypher, query=query, ...)` — but `cypher` already binds positionally to `run`'s first parameter, which both the real `neo4j` driver and this plan's `FakeSession` name `query`. Passing a second `query=` keyword collides with that positional binding and raises `TypeError: got multiple values for argument 'query'` — a real bug in this reference code, not a fixture problem. Fixed by renaming the bound parameter to `search_query` throughout (Cypher placeholder, the `session.run` kwarg, and the test's `params[...]` assertion) — `tests/conftest.py` needs no change at all.
 
 - [ ] **Step 4: Run test to verify it passes**
 
