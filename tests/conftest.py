@@ -9,7 +9,9 @@ class FakeSession:
         self._run_results = run_results or []
         self._run_side_effect = run_side_effect
 
-    def run(self, query, **params):
+    def run(self, query, parameters=None, **kwargs):
+        params = parameters or {}
+        params.update(kwargs)
         self.queries.append((query, params))
         if self._run_side_effect is not None:
             effect = self._run_side_effect

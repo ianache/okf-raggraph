@@ -51,3 +51,23 @@ def test_add_episode_async_rejects_empty_content(fake_driver):
 
     with pytest.raises(ValueError):
         agent.add_episode_async("   ")
+
+
+def test_retrieve_context_runs_hybrid_query_and_parses_results(fake_driver):
+    fake_driver.session_obj._run_results = [
+        {"id": "ep-1", "content": "matched episode", "timestamp": "2026-08-16T00:00:00+00:00", "score": 1.23}
+    ]
+    settings = Settings(_env_file=None)
+    agent = Neo4jMemoryAgent(settings, queue.Queue(), driver=fake_driver)
+
+    results = agent.retrieve_context("matched", top_k=5)
+
+    assert results == [
+        {"id": "ep-1", "content": "matched episode", "timestamp": "2026-08-16T00:00:00+00:00", "score": 1.23}
+    ]
+    query_text, params = fake_driver.session_obj.queries[-1]
+    assert "db.index.fulltext.queryNodes" in query_text
+    assert "coalesce" in query_text
+    assert params["query"] == "matched"
+    assert params["top_k"] == 5
+    assert params["decay_lambda"] == settings.salience_lambda
