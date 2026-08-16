@@ -1,0 +1,52 @@
+from __future__ import annotations
+
+import time
+import queue
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from typing import Any
+
+from neo4j import GraphDatabase
+
+from src.config import Settings
+
+
+@dataclass
+class Episode:
+    id: str
+    content: str
+    timestamp: str
+    s0: float
+    concepts: list[str] = field(default_factory=list)
+
+
+class Neo4jMemoryAgent:
+    def __init__(
+        self,
+        settings: Settings,
+        write_queue: "queue.Queue[Episode]",
+        driver: Any = None,
+    ) -> None:
+        self.settings = settings
+        self.write_queue = write_queue
+        self._driver = driver or GraphDatabase.driver(
+            settings.neo4j_uri, auth=(settings.neo4j_user, settings.neo4j_password)
+        )
+
+    def close(self) -> None:
+        self._driver.close()
+
+    def ensure_schema(self) -> None:
+        with self._driver.session() as session:
+            session.run(
+                "CREATE CONSTRAINT episode_id IF NOT EXISTS "
+                "FOR (e:Episode) REQUIRE e.id IS UNIQUE"
+            )
+            session.run(
+                "CREATE CONSTRAINT concept_id IF NOT EXISTS "
+                "FOR (c:Concept) REQUIRE c.id IS UNIQUE"
+            )
+            session.run(
+                "CREATE FULLTEXT INDEX episode_content IF NOT EXISTS "
+                "FOR (e:Episode) ON EACH [e.content]"
+            )
