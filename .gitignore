@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+.venv/
+.env
+*.egg-info/
+.pytest_cache/
+.coverage
+htmlcov/
+failed_episodes_dlq.jsonl
+.ruff_cache/
+uv.lock.bak
