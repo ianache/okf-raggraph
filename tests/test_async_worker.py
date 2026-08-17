@@ -103,3 +103,30 @@ def test_process_batch_refreshes_pagerank_only_on_success(fake_driver, monkeypat
     worker._process_batch([make_episode(1)])
 
     assert calls == ["refreshed"]
+
+
+def test_process_batch_does_not_refresh_pagerank_on_dlq_fallback(tmp_path, monkeypatch):
+    monkeypatch.setattr("time.sleep", lambda _: None)
+    settings = Settings(_env_file=None, dlq_path=str(tmp_path / "dlq.jsonl"), retry_base_delay=0.01)
+
+    class AlwaysFailDriver:
+        class _Session:
+            def run(self, *a, **k):
+                raise RuntimeError("neo4j down")
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        def session(self):
+            return self._Session()
+
+    worker = AsyncMemoryWorker(settings, queue.Queue(), driver=AlwaysFailDriver())
+    calls = []
+    worker.refresh_pagerank = lambda: calls.append("refreshed")
+
+    worker._process_batch([make_episode(1)])
+
+    assert calls == []
