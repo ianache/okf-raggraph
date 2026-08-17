@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
 import yaml
 
 RESERVED_FILENAMES = {"index.md", "log.md"}
+LINK_PATTERN = re.compile(r"\[[^\]]*\]\(([^)\s]+)\)")
 
 
 @dataclass
@@ -50,3 +52,93 @@ def derive_trust_tier(frontmatter: dict) -> str:
         if by.startswith("human:"):
             return "human-reviewed"
     return "machine-confirmed"
+
+
+def extract_links(concept: OkfConcept, bundle_root: Path) -> list[str]:
+    targets: list[str] = []
+    for match in LINK_PATTERN.finditer(concept.body):
+        target = match.group(1)
+        if target.startswith(("http://", "https://")):
+            continue
+        if target.startswith("/"):
+            resolved = target.lstrip("/")
+        else:
+            resolved_path = (concept.file_path.parent / target).resolve()
+            resolved = str(resolved_path.relative_to(bundle_root.resolve())).replace("\\", "/")
+        if resolved.endswith(".md"):
+            resolved = resolved[: -len(".md")]
+        targets.append(resolved)
+    return targets
+
+
+def _stringify_date(value):
+    """YAML auto-parses bare ISO dates/timestamps into date/datetime objects;
+    normalize back to strings so downstream consumers get a consistent type."""
+    if hasattr(value, "isoformat"):
+        return value.isoformat()
+    return value
+
+
+def concept_to_properties(concept: OkfConcept) -> dict:
+    fm = concept.frontmatter
+    generated = fm.get("generated") or {}
+    return {
+        "id": concept.concept_id,
+        "name": fm.get("title", concept.concept_id),
+        "description": fm.get("description", ""),
+        "okf_type": fm.get("type"),
+        "okf_status": fm.get("status", "stable"),
+        "generated_by": generated.get("by"),
+        "generated_at": _stringify_date(generated.get("at")),
+        "verified_tier": derive_trust_tier(fm),
+        "stale_after": _stringify_date(fm.get("stale_after")),
+        "source": "okf",
+    }
+
+
+def ingest_bundle(bundle_path: Path, driver) -> dict:
+    bundle_root = bundle_path.resolve()
+    concept_files = walk_bundle(bundle_root)
+    concepts: dict[str, OkfConcept] = {}
+    skipped = 0
+    for file_path in concept_files:
+        concept = parse_concept_file(file_path, bundle_root)
+        if concept is None:
+            skipped += 1
+            continue
+        concepts[concept.concept_id] = concept
+
+    edges_created = 0
+    with driver.session() as session:
+        for concept in concepts.values():
+            session.run(
+                """
+                MERGE (c:Concept {id: $id})
+                SET c.name = $name, c.description = $description,
+                    c.okf_type = $okf_type, c.okf_status = $okf_status,
+                    c.generated_by = $generated_by, c.generated_at = $generated_at,
+                    c.verified_tier = $verified_tier, c.stale_after = $stale_after,
+                    c.source = $source
+                """,
+                **concept_to_properties(concept),
+            )
+        for concept in concepts.values():
+            for target_id in extract_links(concept, bundle_root):
+                result = session.run(
+                    """
+                    MATCH (a:Concept {id: $source_id}), (b:Concept {id: $target_id})
+                    MERGE (a)-[:RELATED_TO]->(b)
+                    RETURN count(*) AS created
+                    """,
+                    source_id=concept.concept_id,
+                    target_id=target_id,
+                )
+                row = result.single()
+                if row and row["created"] > 0:
+                    edges_created += 1
+
+    return {
+        "concepts_ingested": len(concepts),
+        "edges_created": edges_created,
+        "skipped": skipped,
+    }

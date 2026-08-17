@@ -1,6 +1,13 @@
 from pathlib import Path
 
-from src.okf_ingest import derive_trust_tier, parse_concept_file, walk_bundle
+from src.okf_ingest import (
+    concept_to_properties,
+    derive_trust_tier,
+    extract_links,
+    ingest_bundle,
+    parse_concept_file,
+    walk_bundle,
+)
 
 
 def write(path: Path, content: str) -> None:
@@ -77,3 +84,110 @@ def test_derive_trust_tier_human_reviewed_when_any_human_verifier():
         ]
     }
     assert derive_trust_tier(fm) == "human-reviewed"
+
+
+def test_extract_links_resolves_absolute_and_relative_forms(tmp_path):
+    write(tmp_path / "tables" / "orders.md", "---\ntype: BigQuery Table\n---\nSee [customers](/tables/customers.md) and [x](./siblings.md).")
+    concept = parse_concept_file(tmp_path / "tables" / "orders.md", tmp_path)
+
+    links = extract_links(concept, tmp_path)
+
+    assert links == ["tables/customers", "tables/siblings"]
+
+
+def test_extract_links_ignores_external_urls(tmp_path):
+    write(tmp_path / "a.md", "---\ntype: Playbook\n---\nSee [external](https://example.com/doc).")
+    concept = parse_concept_file(tmp_path / "a.md", tmp_path)
+
+    assert extract_links(concept, tmp_path) == []
+
+
+def test_concept_to_properties_derives_okf_fields(tmp_path):
+    write(
+        tmp_path / "m.md",
+        "---\n"
+        "type: Metric\n"
+        "title: Revenue\n"
+        "description: Recognized revenue.\n"
+        "status: stable\n"
+        "stale_after: 2026-09-23\n"
+        "generated: { by: reference_agent/gemini-2.5-pro, at: 2026-06-20T22:53:05Z }\n"
+        "verified: { by: human:ahormati, at: 2026-06-25T09:00:00Z }\n"
+        "---\nbody",
+    )
+    concept = parse_concept_file(tmp_path / "m.md", tmp_path)
+
+    props = concept_to_properties(concept)
+
+    assert props["id"] == "m"
+    assert props["name"] == "Revenue"
+    assert props["okf_type"] == "Metric"
+    assert props["okf_status"] == "stable"
+    assert props["generated_by"] == "reference_agent/gemini-2.5-pro"
+    assert props["verified_tier"] == "human-reviewed"
+    assert props["stale_after"] == "2026-09-23"
+    assert props["source"] == "okf"
+
+
+def test_ingest_bundle_merges_concepts_and_creates_edges_for_existing_targets(tmp_path, fake_driver):
+    write(tmp_path / "a.md", "---\ntype: Metric\ntitle: A\n---\nSee [b](/b.md).")
+    write(tmp_path / "b.md", "---\ntype: Metric\ntitle: B\n---\nno links")
+
+    def side_effect(query, params):
+        from unittest.mock import MagicMock
+
+        result = MagicMock()
+        if "RETURN count" in query:
+            result.single.return_value = {"created": 1}
+        return result
+
+    fake_driver.session_obj._run_side_effect = side_effect
+
+    summary = ingest_bundle(tmp_path, fake_driver)
+
+    assert summary["concepts_ingested"] == 2
+    assert summary["edges_created"] == 1
+    assert summary["skipped"] == 0
+
+
+def test_ingest_bundle_sends_merge_queries_with_expected_params(tmp_path, fake_driver):
+    write(tmp_path / "a.md", "---\ntype: Metric\ntitle: A\n---\nSee [b](/b.md).")
+    write(tmp_path / "b.md", "---\ntype: Metric\ntitle: B\n---\nno links")
+
+    def side_effect(query, params):
+        from unittest.mock import MagicMock
+
+        result = MagicMock()
+        if "RETURN count" in query:
+            result.single.return_value = {"created": 1}
+        return result
+
+    fake_driver.session_obj._run_side_effect = side_effect
+
+    ingest_bundle(tmp_path, fake_driver)
+
+    queries = fake_driver.session_obj.queries
+    concept_queries = [(q, p) for q, p in queries if "MERGE (c:Concept" in q]
+    assert len(concept_queries) == 2
+
+    a_params = next(p for q, p in concept_queries if p["id"] == "a")
+    assert a_params["name"] == "A"
+    assert a_params["okf_type"] == "Metric"
+    assert a_params["okf_status"] == "stable"
+    assert a_params["source"] == "okf"
+
+    edge_queries = [(q, p) for q, p in queries if "RELATED_TO" in q]
+    assert len(edge_queries) == 1
+    edge_query, edge_params = edge_queries[0]
+    assert "MATCH (a:Concept {id: $source_id}), (b:Concept {id: $target_id})" in edge_query
+    assert edge_params == {"source_id": "a", "target_id": "b"}
+
+
+def test_ingest_bundle_skips_broken_links_without_error(tmp_path, fake_driver):
+    write(tmp_path / "a.md", "---\ntype: Metric\ntitle: A\n---\nSee [missing](/nope.md).")
+
+    summary = ingest_bundle(tmp_path, fake_driver)
+
+    assert summary["concepts_ingested"] == 1
+    assert summary["edges_created"] == 0
+    assert summary["skipped"] == 0
