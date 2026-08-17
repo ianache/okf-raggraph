@@ -127,16 +127,19 @@ class AsyncMemoryWorker:
 
     def refresh_pagerank(self) -> None:
         rel_type = self.settings.pagerank_relationship_type
-        with self._driver.session() as session:
-            session.run("CALL gds.graph.drop('concept-graph', false)")
-            session.run(
-                "CALL gds.graph.project('concept-graph', 'Concept', $rel_type)",
-                rel_type=rel_type,
-            )
-            session.run(
-                "CALL gds.pageRank.write('concept-graph', {writeProperty: 'globalRelevance'})"
-            )
-            session.run("CALL gds.graph.drop('concept-graph')")
+        try:
+            with self._driver.session() as session:
+                session.run("CALL gds.graph.drop('concept-graph', false)")
+                session.run(
+                    "CALL gds.graph.project('concept-graph', 'Concept', $rel_type)",
+                    rel_type=rel_type,
+                )
+                session.run(
+                    "CALL gds.pageRank.write('concept-graph', {writeProperty: 'globalRelevance'})"
+                )
+                session.run("CALL gds.graph.drop('concept-graph')")
+        except Exception:
+            pass
 
     def replay_dlq(self) -> dict[str, int]:
         if not self.dlq_path.exists():

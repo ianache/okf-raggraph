@@ -28,15 +28,22 @@ def get_agent_and_worker() -> tuple[Neo4jMemoryAgent, AsyncMemoryWorker]:
     settings = Settings()
     shared_queue: "queue.Queue" = queue.Queue(maxsize=settings.queue_maxsize)
     agent = Neo4jMemoryAgent(settings, shared_queue)
+    try:
+        agent.ensure_schema()
+    except Exception:
+        pass
     worker = AsyncMemoryWorker(settings, shared_queue)
     return agent, worker
 
 
 @app.command()
 def add(content: str, concept: list[str] = typer.Option(None, "--concept", "-c")) -> None:
-    agent, _ = get_agent_and_worker()
+    agent, worker = get_agent_and_worker()
     episode_id = agent.add_episode_async(content, concepts=concept or None)
-    console.print(f"Queued episode [bold green]{episode_id}[/bold green]")
+    batch = worker._drain_batch()
+    if batch:
+        worker._process_batch(batch)
+    console.print(f"Queued and processed episode [bold green]{episode_id}[/bold green]")
 
 
 @app.command()

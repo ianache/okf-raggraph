@@ -73,7 +73,7 @@ class Neo4jMemoryAgent:
         cypher = """
         CALL db.index.fulltext.queryNodes('episode_content', $search_query) YIELD node AS e
         OPTIONAL MATCH (e)-[:RELATES_TO]->(c:Concept)
-        WITH e, coalesce(max(c.globalRelevance), 0.0) AS relevance
+        WITH e, coalesce(max(coalesce(c['globalRelevance'], 0.0)), 0.0) AS relevance
         WITH e, relevance,
              e.s0 * exp(-$decay_lambda * ((datetime().epochSeconds - datetime(e.timestamp).epochSeconds) / 3600.0)) AS salience
         RETURN e.id AS id, e.content AS content, e.timestamp AS timestamp,

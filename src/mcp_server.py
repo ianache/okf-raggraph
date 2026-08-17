@@ -45,12 +45,28 @@ def force_consolidation_tool(agent: Neo4jMemoryAgent, episode_ids: list[str] | N
 
 
 def build_health_report(agent: Neo4jMemoryAgent, worker: AsyncMemoryWorker) -> dict[str, Any]:
+    episode_count = 0
     try:
         with agent._driver.session() as session:
-            session.run("RETURN 1")
+            res = session.run("OPTIONAL MATCH (e:Episode) RETURN count(e) AS cnt")
+            record = res.single()
+            if record is not None:
+                episode_count = record["cnt"]
         neo4j_connected = True
     except Exception:
         neo4j_connected = False
+
+    ollama_available = False
+    try:
+        import urllib.request
+        url = f"{agent.settings.ollama_host.rstrip('/')}/api/tags"
+        req = urllib.request.Request(url, method="GET")
+        with urllib.request.urlopen(req, timeout=2) as resp:
+            if resp.status == 200:
+                ollama_available = True
+    except Exception:
+        ollama_available = False
+
     try:
         dlq_count = 0
         if worker.dlq_path.exists():
@@ -61,8 +77,11 @@ def build_health_report(agent: Neo4jMemoryAgent, worker: AsyncMemoryWorker) -> d
         # race with that thread or hit a transient permissions error.
         # Degrade gracefully rather than let this take down the health check.
         dlq_count = None
+
     return {
         "neo4j_connected": neo4j_connected,
+        "episode_count": episode_count,
+        "ollama_available": ollama_available,
         "queue_depth": worker.read_queue.qsize(),
         "dlq_count": dlq_count,
     }

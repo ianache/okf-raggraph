@@ -69,6 +69,8 @@ def test_build_health_report_reports_neo4j_and_queue_state(fake_driver):
     report = build_health_report(agent, worker)
 
     assert report["neo4j_connected"] is True
+    assert "episode_count" in report
+    assert "ollama_available" in report
     assert report["queue_depth"] == 1
     assert report["dlq_count"] == 0
 

@@ -1,0 +1,13 @@
+{
+	"servers": {
+		"my-mcp-server-7ccf8292": {
+			"type": "stdio",
+			"command": "uv",
+			"args": [
+				"run",
+				"D:\\02-PERSONAL\\01-PROJECTS\\35-OKF-RAGGraph\\src\\mcp_server.py"
+			]
+		}
+	},
+	"inputs": []
+}
