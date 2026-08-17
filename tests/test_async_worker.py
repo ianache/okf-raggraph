@@ -130,3 +130,67 @@ def test_process_batch_does_not_refresh_pagerank_on_dlq_fallback(tmp_path, monke
     worker._process_batch([make_episode(1)])
 
     assert calls == []
+
+
+def test_replay_dlq_removes_only_succeeded_lines(tmp_path, monkeypatch):
+    monkeypatch.setattr("time.sleep", lambda _: None)
+    dlq_path = tmp_path / "dlq.jsonl"
+    dlq_path.write_text(
+        json.dumps({"id": "ep-ok", "content": "fine", "timestamp": "2026-08-16T00:00:00+00:00", "s0": 1.0, "concepts": []})
+        + "\n"
+        + json.dumps({"id": "ep-bad", "content": "bad", "timestamp": "2026-08-16T00:00:00+00:00", "s0": 1.0, "concepts": []})
+        + "\n",
+        encoding="utf-8",
+    )
+    settings = Settings(_env_file=None, dlq_path=str(dlq_path), retry_base_delay=0.01)
+
+    class SelectiveFailDriver:
+        class _Session:
+            def __init__(self, outer):
+                self.outer = outer
+
+            def run(self, query, **params):
+                rec_id = params["records"][0]["id"]
+                if rec_id == "ep-bad":
+                    raise RuntimeError("still down")
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        def session(self):
+            return self._Session(self)
+
+    worker = AsyncMemoryWorker(settings, queue.Queue(), driver=SelectiveFailDriver())
+
+    summary = worker.replay_dlq()
+
+    assert summary == {"replayed": 1, "remaining": 1}
+    remaining_lines = dlq_path.read_text(encoding="utf-8").splitlines()
+    assert len(remaining_lines) == 1
+    assert json.loads(remaining_lines[0])["id"] == "ep-bad"
+
+
+def test_replay_dlq_deletes_file_on_full_success(tmp_path, fake_driver):
+    dlq_path = tmp_path / "dlq.jsonl"
+    dlq_path.write_text(
+        json.dumps({"id": "ep-ok", "content": "fine", "timestamp": "2026-08-16T00:00:00+00:00", "s0": 1.0, "concepts": []})
+        + "\n",
+        encoding="utf-8",
+    )
+    settings = Settings(_env_file=None, dlq_path=str(dlq_path))
+    worker = AsyncMemoryWorker(settings, queue.Queue(), driver=fake_driver)
+
+    summary = worker.replay_dlq()
+
+    assert summary == {"replayed": 1, "remaining": 0}
+    assert not dlq_path.exists()
+
+
+def test_replay_dlq_no_file_returns_zeroes(tmp_path, fake_driver):
+    settings = Settings(_env_file=None, dlq_path=str(tmp_path / "missing.jsonl"))
+    worker = AsyncMemoryWorker(settings, queue.Queue(), driver=fake_driver)
+
+    assert worker.replay_dlq() == {"replayed": 0, "remaining": 0}

@@ -137,3 +137,24 @@ class AsyncMemoryWorker:
                 "CALL gds.pageRank.write('concept-graph', {writeProperty: 'globalRelevance'})"
             )
             session.run("CALL gds.graph.drop('concept-graph')")
+
+    def replay_dlq(self) -> dict[str, int]:
+        if not self.dlq_path.exists():
+            return {"replayed": 0, "remaining": 0}
+        lines = self.dlq_path.read_text(encoding="utf-8").splitlines()
+        remaining_lines: list[str] = []
+        replayed = 0
+        for line in lines:
+            if not line.strip():
+                continue
+            record = json.loads(line)
+            episode = Episode(**record)
+            if self._retry_write([episode]):
+                replayed += 1
+            else:
+                remaining_lines.append(line)
+        if remaining_lines:
+            self.dlq_path.write_text("\n".join(remaining_lines) + "\n", encoding="utf-8")
+        else:
+            self.dlq_path.unlink(missing_ok=True)
+        return {"replayed": replayed, "remaining": len(remaining_lines)}
