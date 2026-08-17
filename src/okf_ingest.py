@@ -30,7 +30,10 @@ def parse_concept_file(path: Path, bundle_root: Path) -> OkfConcept | None:
     if len(parts) < 3:
         return None
     _, raw_frontmatter, body = parts
-    frontmatter = yaml.safe_load(raw_frontmatter) or {}
+    try:
+        frontmatter = yaml.safe_load(raw_frontmatter) or {}
+    except yaml.YAMLError:
+        return None
     if not isinstance(frontmatter, dict) or not frontmatter.get("type"):
         return None
     concept_id = str(path.relative_to(bundle_root).with_suffix("")).replace("\\", "/")

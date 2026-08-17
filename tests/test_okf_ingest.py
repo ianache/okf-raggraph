@@ -53,6 +53,13 @@ def test_parse_concept_file_rejects_no_frontmatter(tmp_path):
     assert parse_concept_file(path, tmp_path) is None
 
 
+def test_parse_concept_file_rejects_malformed_yaml(tmp_path):
+    path = tmp_path / "malformed.md"
+    write(path, '---\ntitle: "unterminated quote\n---\nbody')
+
+    assert parse_concept_file(path, tmp_path) is None
+
+
 def test_derive_trust_tier_unverified_by_default():
     assert derive_trust_tier({}) == "unverified"
 
