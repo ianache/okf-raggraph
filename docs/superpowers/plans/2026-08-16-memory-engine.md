@@ -1451,7 +1451,12 @@ def test_search_command_reports_neo4j_outage_without_raising(fake_driver, monkey
     result = runner.invoke(cli_module.app, ["search", "anything"])
 
     assert result.exit_code == 1
-    assert result.exception is None
+    # click's CliRunner always sets result.exception to the SystemExit for
+    # any non-zero exit code -- even a deliberate, handled typer.Exit(1).
+    # "no raised exception through the CLI" means no UNHANDLED exception:
+    # verify it's the controlled SystemExit from typer.Exit(), not some
+    # other exception class leaking past the try/except in the command.
+    assert isinstance(result.exception, SystemExit)
     assert "search unavailable" in result.stdout
 ```
 
@@ -2095,7 +2100,11 @@ def test_ingest_okf_command_reports_failure_without_raising(tmp_path, fake_drive
     result = runner.invoke(cli_module.app, ["ingest-okf", str(tmp_path)])
 
     assert result.exit_code == 1
-    assert result.exception is None
+    # See Task 11's identical note: click's CliRunner always sets
+    # result.exception to the SystemExit for any non-zero exit code, even
+    # a deliberate typer.Exit(1) -- assert it's that controlled SystemExit,
+    # not an unhandled exception leaking past the try/except.
+    assert isinstance(result.exception, SystemExit)
     assert "ingest-okf failed" in result.stdout
 ```
 
