@@ -50,9 +50,16 @@ def build_health_report(agent: Neo4jMemoryAgent, worker: AsyncMemoryWorker) -> d
         neo4j_connected = True
     except Exception:
         neo4j_connected = False
-    dlq_count = 0
-    if worker.dlq_path.exists():
-        dlq_count = sum(1 for line in worker.dlq_path.read_text(encoding="utf-8").splitlines() if line.strip())
+    try:
+        dlq_count = 0
+        if worker.dlq_path.exists():
+            dlq_count = sum(1 for line in worker.dlq_path.read_text(encoding="utf-8").splitlines() if line.strip())
+    except Exception:
+        # DLQ file is actively written/rewritten by the background worker
+        # (including mid-rewrite during replay_dlq()), so a read here can
+        # race with that thread or hit a transient permissions error.
+        # Degrade gracefully rather than let this take down the health check.
+        dlq_count = None
     return {
         "neo4j_connected": neo4j_connected,
         "queue_depth": worker.read_queue.qsize(),
@@ -77,7 +84,10 @@ def build_server(agent: Neo4jMemoryAgent, worker: AsyncMemoryWorker) -> FastMCP:
 
     @mcp.resource("memory://health")
     def health() -> dict[str, Any]:
-        return build_health_report(agent, worker)
+        try:
+            return build_health_report(agent, worker)
+        except Exception as exc:
+            return {"status": "error", "message": str(exc)}
 
     return mcp
 
