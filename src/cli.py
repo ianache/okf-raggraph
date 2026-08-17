@@ -18,6 +18,7 @@ from src.async_worker import AsyncMemoryWorker
 from src.config import Settings
 from src.memory_agent import Neo4jMemoryAgent
 from src.mcp_server import build_health_report
+from src.okf_ingest import ingest_okf_bundle
 
 app = typer.Typer(help="memory-engine administrative CLI")
 console = Console()
@@ -63,6 +64,22 @@ def health() -> None:
     table.add_column("field")
     table.add_column("value")
     for key, value in report.items():
+        table.add_row(key, str(value))
+    console.print(table)
+
+
+@app.command(name="ingest-okf")
+def ingest_okf(source: str, ref: str = typer.Option(None, "--ref")) -> None:
+    agent, _ = get_agent_and_worker()
+    try:
+        summary = ingest_okf_bundle(source, agent.settings, agent._driver, ref)
+    except Exception as exc:
+        console.print(f"[bold red]ingest-okf failed:[/bold red] {exc}")
+        raise typer.Exit(code=1)
+    table = Table(title="OKF ingestion summary")
+    table.add_column("field")
+    table.add_column("value")
+    for key, value in summary.items():
         table.add_row(key, str(value))
     console.print(table)
 

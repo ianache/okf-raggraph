@@ -1,10 +1,12 @@
 from pathlib import Path
 
+from src.config import Settings
 from src.okf_ingest import (
     concept_to_properties,
     derive_trust_tier,
     extract_links,
     ingest_bundle,
+    ingest_okf_bundle,
     is_git_url,
     parse_concept_file,
     resolve_bundle_path,
@@ -251,3 +253,12 @@ def test_resolve_bundle_path_fetches_existing_clone_instead_of_cloning(tmp_path,
     assert resolved == target
     assert ["git", "-C", str(target), "fetch", "--all"] in calls
     assert not any("clone" in str(call_args) for call_args in calls)
+
+
+def test_ingest_okf_bundle_uses_local_path_directly(tmp_path, fake_driver):
+    write(tmp_path / "a.md", "---\ntype: Metric\ntitle: A\n---\nno links")
+    settings = Settings(_env_file=None, okf_cache_dir=str(tmp_path / "cache"))
+
+    summary = ingest_okf_bundle(str(tmp_path), settings, fake_driver)
+
+    assert summary["concepts_ingested"] == 1

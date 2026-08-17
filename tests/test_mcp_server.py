@@ -11,6 +11,7 @@ from src.mcp_server import (
     retrieve_context_tool,
 )
 from src.memory_agent import Neo4jMemoryAgent
+from src.okf_ingest import ingest_okf_bundle_tool
 from tests.conftest import FakeDriver
 
 
@@ -111,3 +112,18 @@ def test_build_server_registers_all_tools_and_health_resource(fake_driver):
 
     assert {"add_memory_tool", "retrieve_context", "force_consolidation"} <= tool_names
     assert "memory://health" in resource_uris
+
+
+def test_ingest_okf_bundle_tool_wraps_ingest_bundle(tmp_path, fake_driver, monkeypatch):
+    from src.config import Settings
+
+    settings = Settings(_env_file=None, okf_cache_dir=str(tmp_path / "cache"))
+    monkeypatch.setattr(
+        "src.okf_ingest.ingest_bundle",
+        lambda bundle_path, driver: {"concepts_ingested": 1, "edges_created": 0, "skipped": 0},
+    )
+
+    result = ingest_okf_bundle_tool(settings, fake_driver, str(tmp_path))
+
+    assert result["status"] == "ok"
+    assert result["summary"]["concepts_ingested"] == 1

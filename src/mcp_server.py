@@ -17,6 +17,7 @@ from mcp.server.fastmcp import FastMCP
 
 from src.async_worker import AsyncMemoryWorker
 from src.memory_agent import Neo4jMemoryAgent
+from src.okf_ingest import ingest_okf_bundle_tool
 
 
 def add_memory(agent: Neo4jMemoryAgent, content: str, concepts: list[str] | None = None) -> dict[str, Any]:
@@ -81,6 +82,10 @@ def build_server(agent: Neo4jMemoryAgent, worker: AsyncMemoryWorker) -> FastMCP:
     @mcp.tool()
     def force_consolidation(episode_ids: list[str] | None = None) -> dict[str, Any]:
         return force_consolidation_tool(agent, episode_ids)
+
+    @mcp.tool()
+    def ingest_okf_bundle(source: str, ref: str | None = None) -> dict[str, Any]:
+        return ingest_okf_bundle_tool(agent.settings, agent._driver, source, ref)
 
     @mcp.resource("memory://health")
     def health() -> dict[str, Any]:

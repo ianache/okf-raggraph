@@ -168,3 +168,17 @@ def resolve_bundle_path(source: str, cache_dir: Path, ref: str | None = None) ->
     if ref:
         subprocess.run(["git", "-C", str(target), "checkout", ref], check=True)
     return target
+
+
+def ingest_okf_bundle(source: str, settings, driver, ref: str | None = None) -> dict:
+    cache_dir = Path(settings.okf_cache_dir).expanduser()
+    bundle_path = resolve_bundle_path(source, cache_dir, ref)
+    return ingest_bundle(bundle_path, driver)
+
+
+def ingest_okf_bundle_tool(settings, driver, source: str, ref: str | None = None) -> dict:
+    try:
+        summary = ingest_okf_bundle(source, settings, driver, ref)
+        return {"status": "ok", "summary": summary}
+    except Exception as exc:
+        return {"status": "error", "message": str(exc)}
