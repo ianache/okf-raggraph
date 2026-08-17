@@ -5,7 +5,9 @@ from src.okf_ingest import (
     derive_trust_tier,
     extract_links,
     ingest_bundle,
+    is_git_url,
     parse_concept_file,
+    resolve_bundle_path,
     walk_bundle,
 )
 
@@ -204,11 +206,6 @@ def test_ingest_bundle_counts_skipped_for_malformed_files(tmp_path, fake_driver)
     assert summary["edges_created"] == 0
 
 
-from unittest.mock import call
-
-from src.okf_ingest import is_git_url, resolve_bundle_path
-
-
 def test_is_git_url_detects_https_and_git_suffix():
     assert is_git_url("https://github.com/acme/bundle.git") is True
     assert is_git_url("git@github.com:acme/bundle.git") is True
@@ -235,5 +232,22 @@ def test_resolve_bundle_path_clones_git_url(tmp_path, monkeypatch):
     resolved = resolve_bundle_path("https://github.com/acme/bundle.git", cache_dir, ref="v1.0")
 
     assert resolved == cache_dir / "bundle"
-    assert calls[0][:2] == ["git", "clone"]
+    assert calls[0] == ["git", "clone", "https://github.com/acme/bundle.git", str(cache_dir / "bundle")]
     assert calls[-1] == ["git", "-C", str(resolved), "checkout", "v1.0"]
+
+
+def test_resolve_bundle_path_fetches_existing_clone_instead_of_cloning(tmp_path, monkeypatch):
+    calls = []
+    monkeypatch.setattr(
+        "src.okf_ingest.subprocess.run",
+        lambda args, **kwargs: calls.append(args),
+    )
+    cache_dir = tmp_path / "cache"
+    target = cache_dir / "bundle"
+    target.mkdir(parents=True, exist_ok=True)
+
+    resolved = resolve_bundle_path("https://github.com/acme/bundle.git", cache_dir)
+
+    assert resolved == target
+    assert ["git", "-C", str(target), "fetch", "--all"] in calls
+    assert not any("clone" in str(call_args) for call_args in calls)
