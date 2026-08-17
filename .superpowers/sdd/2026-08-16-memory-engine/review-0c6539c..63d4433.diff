@@ -1,0 +1,72 @@
+# Review package: 0c6539c..63d4433224f6574aa1df1b4d5fa2b929c8dd0952
+
+## Commits
+63d4433 test: verify consolidate() MERGE params and episode_ids-targeted fetch
+
+## Files changed
+ tests/test_memory_agent.py | 36 +++++++++++++++++++++++++++++++++++-
+ 1 file changed, 35 insertions(+), 1 deletion(-)
+
+## Diff
+diff --git a/tests/test_memory_agent.py b/tests/test_memory_agent.py
+index f607288..a35d980 100644
+--- a/tests/test_memory_agent.py
++++ b/tests/test_memory_agent.py
+@@ -89,22 +89,56 @@ def test_consolidate_creates_concepts_from_ollama_response(fake_driver, monkeypa
+                 "message": {
+                     "content": '[{"name": "sky-color", "description": "The sky appears blue."}]'
+                 }
+             }
+ 
+     monkeypatch.setattr("src.memory_agent.Client", FakeOllamaClient)
+ 
+     summary = agent.consolidate()
+ 
+     assert summary == {"concepts_created": 1}
+-    merge_queries = [q for q, p in fake_driver.session_obj.queries if "MERGE (c:Concept" in q]
++    merge_queries = [(q, p) for q, p in fake_driver.session_obj.queries if "MERGE (c:Concept" in q]
+     assert merge_queries
++    _, params = merge_queries[0]
++    assert params["name"] == "sky-color"
++    assert params["description"] == "The sky appears blue."
++    assert params["id"] == "sky-color"
+ 
+ 
+ def test_consolidate_returns_zero_when_no_episodes(fake_driver):
+     settings = Settings(_env_file=None)
+     fake_driver.session_obj._run_results = []
+     agent = Neo4jMemoryAgent(settings, queue.Queue(), driver=fake_driver)
+ 
+     summary = agent.consolidate()
+ 
+     assert summary == {"concepts_created": 0}
++
++
++def test_consolidate_with_specific_episode_ids_uses_targeted_query(fake_driver, monkeypatch):
++    settings = Settings(_env_file=None)
++    fake_driver.session_obj._run_results = [
++        {"id": "ep-1", "content": "specific episode content", "timestamp": "2026-08-16T00:00:00+00:00"}
++    ]
++    agent = Neo4jMemoryAgent(settings, queue.Queue(), driver=fake_driver)
++
++    class FakeOllamaClient:
++        def __init__(self, host):
++            self.host = host
++
++        def chat(self, model, messages):
++            return {
++                "message": {
++                    "content": '[{"name": "specific-concept", "description": "A targeted concept."}]'
++                }
++            }
++
++    monkeypatch.setattr("src.memory_agent.Client", FakeOllamaClient)
++
++    summary = agent.consolidate(episode_ids=["ep-1", "ep-2"])
++
++    assert summary == {"concepts_created": 1}
++    # Verify the fetch query used the WHERE clause with the provided IDs
++    fetch_queries = [(q, p) for q, p in fake_driver.session_obj.queries if "WHERE e.id IN $ids" in q]
++    assert fetch_queries
++    _, params = fetch_queries[0]
++    assert params["ids"] == ["ep-1", "ep-2"]

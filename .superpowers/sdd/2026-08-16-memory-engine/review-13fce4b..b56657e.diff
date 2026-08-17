@@ -1,0 +1,127 @@
+# Review package: 13fce4b88b94fb32d5df5845e98f5b5f75a5b72b..b56657e
+
+## Commits
+b56657e fix: use search_query parameter to avoid naming collision with method parameter
+ca07a27 docs: fix Task 4 plan's query kwarg naming collision (query -> search_query)
+
+## Files changed
+ docs/superpowers/plans/2026-08-16-memory-engine.md | 8 +++++---
+ src/memory_agent.py                                | 4 ++--
+ tests/test_memory_agent.py                         | 2 +-
+ 3 files changed, 8 insertions(+), 6 deletions(-)
+
+## Diff
+diff --git a/docs/superpowers/plans/2026-08-16-memory-engine.md b/docs/superpowers/plans/2026-08-16-memory-engine.md
+index b645497..0c35678 100644
+--- a/docs/superpowers/plans/2026-08-16-memory-engine.md
++++ b/docs/superpowers/plans/2026-08-16-memory-engine.md
+@@ -462,53 +462,55 @@ def test_retrieve_context_runs_hybrid_query_and_parses_results(fake_driver):
+     agent = Neo4jMemoryAgent(settings, queue.Queue(), driver=fake_driver)
+ 
+     results = agent.retrieve_context("matched", top_k=5)
+ 
+     assert results == [
+         {"id": "ep-1", "content": "matched episode", "timestamp": "2026-08-16T00:00:00+00:00", "score": 1.23}
+     ]
+     query_text, params = fake_driver.session_obj.queries[-1]
+     assert "db.index.fulltext.queryNodes" in query_text
+     assert "coalesce" in query_text
+-    assert params["query"] == "matched"
++    assert params["search_query"] == "matched"
+     assert params["top_k"] == 5
+     assert params["decay_lambda"] == settings.salience_lambda
+ ```
+ 
+ - [ ] **Step 2: Run test to verify it fails**
+ 
+ Run: `uv run pytest tests/test_memory_agent.py -k retrieve_context -v`
+ Expected: FAIL with `AttributeError: 'Neo4jMemoryAgent' object has no attribute 'retrieve_context'`
+ 
+ - [ ] **Step 3: Implement retrieve_context**
+ 
+ ```python
+ # src/memory_agent.py (add method to Neo4jMemoryAgent)
+     def retrieve_context(self, query: str, top_k: int = 5) -> list[dict[str, Any]]:
+         cypher = """
+-        CALL db.index.fulltext.queryNodes('episode_content', $query) YIELD node AS e
++        CALL db.index.fulltext.queryNodes('episode_content', $search_query) YIELD node AS e
+         OPTIONAL MATCH (e)-[:RELATES_TO]->(c:Concept)
+         WITH e, coalesce(max(c.globalRelevance), 0.0) AS relevance
+         WITH e, relevance,
+              e.s0 * exp(-$decay_lambda * ((datetime().epochSeconds - datetime(e.timestamp).epochSeconds) / 3600.0)) AS salience
+         RETURN e.id AS id, e.content AS content, e.timestamp AS timestamp,
+                salience + relevance AS score
+         ORDER BY score DESC
+         LIMIT $top_k
+         """
+         with self._driver.session() as session:
+             result = session.run(
+-                cypher, query=query, decay_lambda=self.settings.salience_lambda, top_k=top_k
++                cypher, search_query=query, decay_lambda=self.settings.salience_lambda, top_k=top_k
+             )
+             return [dict(record) for record in result]
+ ```
+ 
++**Ruling note (added after implementation):** the original snippet above passed `query=query` as a bound Cypher parameter into `session.run(cypher, query=query, ...)` — but `cypher` already binds positionally to `run`'s first parameter, which both the real `neo4j` driver and this plan's `FakeSession` name `query`. Passing a second `query=` keyword collides with that positional binding and raises `TypeError: got multiple values for argument 'query'` — a real bug in this reference code, not a fixture problem. Fixed by renaming the bound parameter to `search_query` throughout (Cypher placeholder, the `session.run` kwarg, and the test's `params[...]` assertion) — `tests/conftest.py` needs no change at all.
++
+ - [ ] **Step 4: Run test to verify it passes**
+ 
+ Run: `uv run pytest tests/test_memory_agent.py -k retrieve_context -v`
+ Expected: PASS
+ 
+ - [ ] **Step 5: Commit**
+ 
+ ```bash
+ git add src/memory_agent.py tests/test_memory_agent.py
+ git commit -m "feat: add hybrid retrieve_context (salience + PageRank)"
+diff --git a/src/memory_agent.py b/src/memory_agent.py
+index 05fc023..0d939d5 100644
+--- a/src/memory_agent.py
++++ b/src/memory_agent.py
+@@ -60,25 +60,25 @@ class Neo4jMemoryAgent:
+             content=content,
+             timestamp=datetime.now(timezone.utc).isoformat(),
+             s0=self.settings.salience_s0,
+             concepts=concepts or [],
+         )
+         self.write_queue.put_nowait(episode)
+         return episode_id
+ 
+     def retrieve_context(self, query: str, top_k: int = 5) -> list[dict[str, Any]]:
+         cypher = """
+-        CALL db.index.fulltext.queryNodes('episode_content', $query) YIELD node AS e
++        CALL db.index.fulltext.queryNodes('episode_content', $search_query) YIELD node AS e
+         OPTIONAL MATCH (e)-[:RELATES_TO]->(c:Concept)
+         WITH e, coalesce(max(c.globalRelevance), 0.0) AS relevance
+         WITH e, relevance,
+              e.s0 * exp(-$decay_lambda * ((datetime().epochSeconds - datetime(e.timestamp).epochSeconds) / 3600.0)) AS salience
+         RETURN e.id AS id, e.content AS content, e.timestamp AS timestamp,
+                salience + relevance AS score
+         ORDER BY score DESC
+         LIMIT $top_k
+         """
+         with self._driver.session() as session:
+             result = session.run(
+-                cypher, parameters={"query": query, "decay_lambda": self.settings.salience_lambda, "top_k": top_k}
++                cypher, search_query=query, decay_lambda=self.settings.salience_lambda, top_k=top_k
+             )
+             return [dict(record) for record in result]
+diff --git a/tests/test_memory_agent.py b/tests/test_memory_agent.py
+index 55b64e7..56b2234 100644
+--- a/tests/test_memory_agent.py
++++ b/tests/test_memory_agent.py
+@@ -61,13 +61,13 @@ def test_retrieve_context_runs_hybrid_query_and_parses_results(fake_driver):
+     agent = Neo4jMemoryAgent(settings, queue.Queue(), driver=fake_driver)
+ 
+     results = agent.retrieve_context("matched", top_k=5)
+ 
+     assert results == [
+         {"id": "ep-1", "content": "matched episode", "timestamp": "2026-08-16T00:00:00+00:00", "score": 1.23}
+     ]
+     query_text, params = fake_driver.session_obj.queries[-1]
+     assert "db.index.fulltext.queryNodes" in query_text
+     assert "coalesce" in query_text
+-    assert params["query"] == "matched"
++    assert params["search_query"] == "matched"
+     assert params["top_k"] == 5
+     assert params["decay_lambda"] == settings.salience_lambda

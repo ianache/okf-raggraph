@@ -1,0 +1,73 @@
+# Review package: 2a788f6..817bd5a1a73fd85f496cb1b9bfc0447c8e1f13c2
+
+## Commits
+817bd5a fix: return None for malformed YAML frontmatter instead of raising
+
+## Files changed
+ src/okf_ingest.py        | 5 ++++-
+ tests/test_okf_ingest.py | 7 +++++++
+ 2 files changed, 11 insertions(+), 1 deletion(-)
+
+## Diff
+diff --git a/src/okf_ingest.py b/src/okf_ingest.py
+index ca4c834..16158b0 100644
+--- a/src/okf_ingest.py
++++ b/src/okf_ingest.py
+@@ -23,21 +23,24 @@ def walk_bundle(bundle_path: Path) -> list[Path]:
+ 
+ 
+ def parse_concept_file(path: Path, bundle_root: Path) -> OkfConcept | None:
+     text = path.read_text(encoding="utf-8")
+     if not text.startswith("---"):
+         return None
+     parts = text.split("---", 2)
+     if len(parts) < 3:
+         return None
+     _, raw_frontmatter, body = parts
+-    frontmatter = yaml.safe_load(raw_frontmatter) or {}
++    try:
++        frontmatter = yaml.safe_load(raw_frontmatter) or {}
++    except yaml.YAMLError:
++        return None
+     if not isinstance(frontmatter, dict) or not frontmatter.get("type"):
+         return None
+     concept_id = str(path.relative_to(bundle_root).with_suffix("")).replace("\\", "/")
+     return OkfConcept(concept_id=concept_id, frontmatter=frontmatter, body=body.strip(), file_path=path)
+ 
+ 
+ def derive_trust_tier(frontmatter: dict) -> str:
+     verified = frontmatter.get("verified")
+     if not verified:
+         return "unverified"
+diff --git a/tests/test_okf_ingest.py b/tests/test_okf_ingest.py
+index d4634bb..d10f78a 100644
+--- a/tests/test_okf_ingest.py
++++ b/tests/test_okf_ingest.py
+@@ -46,20 +46,27 @@ def test_parse_concept_file_rejects_missing_type(tmp_path):
+     assert parse_concept_file(path, tmp_path) is None
+ 
+ 
+ def test_parse_concept_file_rejects_no_frontmatter(tmp_path):
+     path = tmp_path / "plain.md"
+     write(path, "just a plain markdown file, no frontmatter")
+ 
+     assert parse_concept_file(path, tmp_path) is None
+ 
+ 
++def test_parse_concept_file_rejects_malformed_yaml(tmp_path):
++    path = tmp_path / "malformed.md"
++    write(path, '---\ntitle: "unterminated quote\n---\nbody')
++
++    assert parse_concept_file(path, tmp_path) is None
++
++
+ def test_derive_trust_tier_unverified_by_default():
+     assert derive_trust_tier({}) == "unverified"
+ 
+ 
+ def test_derive_trust_tier_machine_confirmed_for_process_actor():
+     fm = {"verified": {"by": "process:finance-nightly", "at": "2026-06-26T02:00:00Z"}}
+     assert derive_trust_tier(fm) == "machine-confirmed"
+ 
+ 
+ def test_derive_trust_tier_human_reviewed_when_any_human_verifier():

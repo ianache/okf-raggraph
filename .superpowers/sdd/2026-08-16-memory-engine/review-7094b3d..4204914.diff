@@ -1,0 +1,302 @@
+# Review package: 7094b3d..420491491d24097bc80142afb1ad0e010273b216
+
+## Commits
+4204914 feat: expose OKF ingestion via MCP tool and ingest-okf CLI command
+
+## Files changed
+ src/cli.py               | 17 +++++++++++++++++
+ src/mcp_server.py        |  5 +++++
+ src/okf_ingest.py        | 14 ++++++++++++++
+ tests/test_cli.py        | 34 ++++++++++++++++++++++++++++++++++
+ tests/test_mcp_server.py | 16 ++++++++++++++++
+ tests/test_okf_ingest.py | 11 +++++++++++
+ 6 files changed, 97 insertions(+)
+
+## Diff
+diff --git a/src/cli.py b/src/cli.py
+index 2284d0d..52117ae 100644
+--- a/src/cli.py
++++ b/src/cli.py
+@@ -11,20 +11,21 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+ import queue
+ 
+ import typer
+ from rich.console import Console
+ from rich.table import Table
+ 
+ from src.async_worker import AsyncMemoryWorker
+ from src.config import Settings
+ from src.memory_agent import Neo4jMemoryAgent
+ from src.mcp_server import build_health_report
++from src.okf_ingest import ingest_okf_bundle
+ 
+ app = typer.Typer(help="memory-engine administrative CLI")
+ console = Console()
+ 
+ 
+ def get_agent_and_worker() -> tuple[Neo4jMemoryAgent, AsyncMemoryWorker]:
+     settings = Settings()
+     shared_queue: "queue.Queue" = queue.Queue(maxsize=settings.queue_maxsize)
+     agent = Neo4jMemoryAgent(settings, shared_queue)
+     worker = AsyncMemoryWorker(settings, shared_queue)
+@@ -60,19 +61,35 @@ def health() -> None:
+     agent, worker = get_agent_and_worker()
+     report = build_health_report(agent, worker)
+     table = Table(title="memory-engine health")
+     table.add_column("field")
+     table.add_column("value")
+     for key, value in report.items():
+         table.add_row(key, str(value))
+     console.print(table)
+ 
+ 
++@app.command(name="ingest-okf")
++def ingest_okf(source: str, ref: str = typer.Option(None, "--ref")) -> None:
++    agent, _ = get_agent_and_worker()
++    try:
++        summary = ingest_okf_bundle(source, agent.settings, agent._driver, ref)
++    except Exception as exc:
++        console.print(f"[bold red]ingest-okf failed:[/bold red] {exc}")
++        raise typer.Exit(code=1)
++    table = Table(title="OKF ingestion summary")
++    table.add_column("field")
++    table.add_column("value")
++    for key, value in summary.items():
++        table.add_row(key, str(value))
++    console.print(table)
++
++
+ @app.command(name="replay-dlq")
+ def replay_dlq() -> None:
+     _, worker = get_agent_and_worker()
+     summary = worker.replay_dlq()
+     console.print(f"replayed={summary['replayed']} remaining={summary['remaining']}")
+ 
+ 
+ if __name__ == "__main__":
+     app()
+diff --git a/src/mcp_server.py b/src/mcp_server.py
+index 8ea083f..fce945d 100644
+--- a/src/mcp_server.py
++++ b/src/mcp_server.py
+@@ -10,20 +10,21 @@ from pathlib import Path
+ # under pytest (where the repo root is already on sys.path via
+ # pyproject.toml's `pythonpath = ["."]`, making this a harmless no-op).
+ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+ 
+ from typing import Any
+ 
+ from mcp.server.fastmcp import FastMCP
+ 
+ from src.async_worker import AsyncMemoryWorker
+ from src.memory_agent import Neo4jMemoryAgent
++from src.okf_ingest import ingest_okf_bundle_tool
+ 
+ 
+ def add_memory(agent: Neo4jMemoryAgent, content: str, concepts: list[str] | None = None) -> dict[str, Any]:
+     try:
+         episode_id = agent.add_episode_async(content, concepts)
+         return {"status": "queued", "episode_id": episode_id}
+     except Exception as exc:
+         return {"status": "error", "message": str(exc)}
+ 
+ 
+@@ -75,20 +76,24 @@ def build_server(agent: Neo4jMemoryAgent, worker: AsyncMemoryWorker) -> FastMCP:
+         return add_memory(agent, content, concepts)
+ 
+     @mcp.tool()
+     def retrieve_context(query: str, top_k: int = 5) -> dict[str, Any]:
+         return retrieve_context_tool(agent, query, top_k)
+ 
+     @mcp.tool()
+     def force_consolidation(episode_ids: list[str] | None = None) -> dict[str, Any]:
+         return force_consolidation_tool(agent, episode_ids)
+ 
++    @mcp.tool()
++    def ingest_okf_bundle(source: str, ref: str | None = None) -> dict[str, Any]:
++        return ingest_okf_bundle_tool(agent.settings, agent._driver, source, ref)
++
+     @mcp.resource("memory://health")
+     def health() -> dict[str, Any]:
+         try:
+             return build_health_report(agent, worker)
+         except Exception as exc:
+             return {"status": "error", "message": str(exc)}
+ 
+     return mcp
+ 
+ 
+diff --git a/src/okf_ingest.py b/src/okf_ingest.py
+index 5405a8f..d8b930c 100644
+--- a/src/okf_ingest.py
++++ b/src/okf_ingest.py
+@@ -161,10 +161,24 @@ def resolve_bundle_path(source: str, cache_dir: Path, ref: str | None = None) ->
+         repo_name = source.rstrip("/").rsplit("/", 1)[-1].removesuffix(".git")
+     target = cache_dir / repo_name
+     cache_dir.mkdir(parents=True, exist_ok=True)
+     if target.exists():
+         subprocess.run(["git", "-C", str(target), "fetch", "--all"], check=True)
+     else:
+         subprocess.run(["git", "clone", source, str(target)], check=True)
+     if ref:
+         subprocess.run(["git", "-C", str(target), "checkout", ref], check=True)
+     return target
++
++
++def ingest_okf_bundle(source: str, settings, driver, ref: str | None = None) -> dict:
++    cache_dir = Path(settings.okf_cache_dir).expanduser()
++    bundle_path = resolve_bundle_path(source, cache_dir, ref)
++    return ingest_bundle(bundle_path, driver)
++
++
++def ingest_okf_bundle_tool(settings, driver, source: str, ref: str | None = None) -> dict:
++    try:
++        summary = ingest_okf_bundle(source, settings, driver, ref)
++        return {"status": "ok", "summary": summary}
++    except Exception as exc:
++        return {"status": "error", "message": str(exc)}
+diff --git a/tests/test_cli.py b/tests/test_cli.py
+index f14f694..4c28261 100644
+--- a/tests/test_cli.py
++++ b/tests/test_cli.py
+@@ -69,10 +69,44 @@ def test_search_command_reports_neo4j_outage_without_raising(fake_driver, monkey
+         raise RuntimeError("neo4j down")
+ 
+     monkeypatch.setattr(agent, "retrieve_context", boom)
+     monkeypatch.setattr(cli_module, "get_agent_and_worker", lambda: (agent, worker))
+ 
+     result = runner.invoke(cli_module.app, ["search", "anything"])
+ 
+     assert result.exit_code == 1
+     assert isinstance(result.exception, SystemExit)
+     assert "search unavailable" in result.stdout
++
++
++def test_ingest_okf_command_prints_summary(tmp_path, fake_driver, monkeypatch):
++    agent, worker = build_context(fake_driver)
++    monkeypatch.setattr(cli_module, "get_agent_and_worker", lambda: (agent, worker))
++    monkeypatch.setattr(
++        "src.cli.ingest_okf_bundle",
++        lambda source, settings, driver, ref=None: {"concepts_ingested": 3, "edges_created": 1, "skipped": 0},
++    )
++
++    result = runner.invoke(cli_module.app, ["ingest-okf", str(tmp_path)])
++
++    assert result.exit_code == 0
++    assert "concepts_ingested" in result.stdout
++
++
++def test_ingest_okf_command_reports_failure_without_raising(tmp_path, fake_driver, monkeypatch):
++    agent, worker = build_context(fake_driver)
++    monkeypatch.setattr(cli_module, "get_agent_and_worker", lambda: (agent, worker))
++
++    def boom(source, settings, driver, ref=None):
++        raise RuntimeError("bundle not found")
++
++    monkeypatch.setattr("src.cli.ingest_okf_bundle", boom)
++
++    result = runner.invoke(cli_module.app, ["ingest-okf", str(tmp_path)])
++
++    assert result.exit_code == 1
++    # See Task 11's identical note: click's CliRunner always sets
++    # result.exception to the SystemExit for any non-zero exit code, even
++    # a deliberate typer.Exit(1) -- assert it's that controlled SystemExit,
++    # not an unhandled exception leaking past the try/except.
++    assert isinstance(result.exception, SystemExit)
++    assert "ingest-okf failed" in result.stdout
+diff --git a/tests/test_mcp_server.py b/tests/test_mcp_server.py
+index 0902e19..994e5a3 100644
+--- a/tests/test_mcp_server.py
++++ b/tests/test_mcp_server.py
+@@ -4,20 +4,21 @@ import queue
+ from src.async_worker import AsyncMemoryWorker
+ from src.config import Settings
+ from src.mcp_server import (
+     add_memory,
+     build_health_report,
+     build_server,
+     force_consolidation_tool,
+     retrieve_context_tool,
+ )
+ from src.memory_agent import Neo4jMemoryAgent
++from src.okf_ingest import ingest_okf_bundle_tool
+ from tests.conftest import FakeDriver
+ 
+ 
+ def make_agent_and_worker(fake_driver):
+     settings = Settings(_env_file=None)
+     q = queue.Queue()
+     agent = Neo4jMemoryAgent(settings, q, driver=fake_driver)
+     worker = AsyncMemoryWorker(settings, q, driver=fake_driver)
+     return agent, worker
+ 
+@@ -104,10 +105,25 @@ def test_build_health_report_reports_neo4j_disconnected_on_backend_failure():
+ def test_build_server_registers_all_tools_and_health_resource(fake_driver):
+     agent, worker = make_agent_and_worker(fake_driver)
+ 
+     server = build_server(agent, worker)
+ 
+     tool_names = {t.name for t in asyncio.run(server.list_tools())}
+     resource_uris = {str(r.uri) for r in asyncio.run(server.list_resources())}
+ 
+     assert {"add_memory_tool", "retrieve_context", "force_consolidation"} <= tool_names
+     assert "memory://health" in resource_uris
++
++
++def test_ingest_okf_bundle_tool_wraps_ingest_bundle(tmp_path, fake_driver, monkeypatch):
++    from src.config import Settings
++
++    settings = Settings(_env_file=None, okf_cache_dir=str(tmp_path / "cache"))
++    monkeypatch.setattr(
++        "src.okf_ingest.ingest_bundle",
++        lambda bundle_path, driver: {"concepts_ingested": 1, "edges_created": 0, "skipped": 0},
++    )
++
++    result = ingest_okf_bundle_tool(settings, fake_driver, str(tmp_path))
++
++    assert result["status"] == "ok"
++    assert result["summary"]["concepts_ingested"] == 1
+diff --git a/tests/test_okf_ingest.py b/tests/test_okf_ingest.py
+index 56e6f73..c6c66f5 100644
+--- a/tests/test_okf_ingest.py
++++ b/tests/test_okf_ingest.py
+@@ -1,17 +1,19 @@
+ from pathlib import Path
+ 
++from src.config import Settings
+ from src.okf_ingest import (
+     concept_to_properties,
+     derive_trust_tier,
+     extract_links,
+     ingest_bundle,
++    ingest_okf_bundle,
+     is_git_url,
+     parse_concept_file,
+     resolve_bundle_path,
+     walk_bundle,
+ )
+ 
+ 
+ def write(path: Path, content: str) -> None:
+     path.parent.mkdir(parents=True, exist_ok=True)
+     path.write_text(content, encoding="utf-8")
+@@ -244,10 +246,19 @@ def test_resolve_bundle_path_fetches_existing_clone_instead_of_cloning(tmp_path,
+     )
+     cache_dir = tmp_path / "cache"
+     target = cache_dir / "bundle"
+     target.mkdir(parents=True, exist_ok=True)
+ 
+     resolved = resolve_bundle_path("https://github.com/acme/bundle.git", cache_dir)
+ 
+     assert resolved == target
+     assert ["git", "-C", str(target), "fetch", "--all"] in calls
+     assert not any("clone" in str(call_args) for call_args in calls)
++
++
++def test_ingest_okf_bundle_uses_local_path_directly(tmp_path, fake_driver):
++    write(tmp_path / "a.md", "---\ntype: Metric\ntitle: A\n---\nno links")
++    settings = Settings(_env_file=None, okf_cache_dir=str(tmp_path / "cache"))
++
++    summary = ingest_okf_bundle(str(tmp_path), settings, fake_driver)
++
++    assert summary["concepts_ingested"] == 1

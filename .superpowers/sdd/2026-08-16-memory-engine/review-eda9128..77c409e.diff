@@ -1,0 +1,156 @@
+# Review package: eda9128..77c409eb0d4ddb7957f6566f0d9c0f23fb5a4f96
+
+## Commits
+77c409e fix: harden health report against DLQ read errors, add error-path and build_server tests
+
+## Files changed
+ src/mcp_server.py        | 18 ++++++++++++++----
+ tests/test_mcp_server.py | 44 ++++++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 58 insertions(+), 4 deletions(-)
+
+## Diff
+diff --git a/src/mcp_server.py b/src/mcp_server.py
+index a8d4efe..8ea083f 100644
+--- a/src/mcp_server.py
++++ b/src/mcp_server.py
+@@ -43,23 +43,30 @@ def force_consolidation_tool(agent: Neo4jMemoryAgent, episode_ids: list[str] | N
+         return {"status": "error", "message": str(exc)}
+ 
+ 
+ def build_health_report(agent: Neo4jMemoryAgent, worker: AsyncMemoryWorker) -> dict[str, Any]:
+     try:
+         with agent._driver.session() as session:
+             session.run("RETURN 1")
+         neo4j_connected = True
+     except Exception:
+         neo4j_connected = False
+-    dlq_count = 0
+-    if worker.dlq_path.exists():
+-        dlq_count = sum(1 for line in worker.dlq_path.read_text(encoding="utf-8").splitlines() if line.strip())
++    try:
++        dlq_count = 0
++        if worker.dlq_path.exists():
++            dlq_count = sum(1 for line in worker.dlq_path.read_text(encoding="utf-8").splitlines() if line.strip())
++    except Exception:
++        # DLQ file is actively written/rewritten by the background worker
++        # (including mid-rewrite during replay_dlq()), so a read here can
++        # race with that thread or hit a transient permissions error.
++        # Degrade gracefully rather than let this take down the health check.
++        dlq_count = None
+     return {
+         "neo4j_connected": neo4j_connected,
+         "queue_depth": worker.read_queue.qsize(),
+         "dlq_count": dlq_count,
+     }
+ 
+ 
+ def build_server(agent: Neo4jMemoryAgent, worker: AsyncMemoryWorker) -> FastMCP:
+     mcp = FastMCP("memory-engine")
+ 
+@@ -70,21 +77,24 @@ def build_server(agent: Neo4jMemoryAgent, worker: AsyncMemoryWorker) -> FastMCP:
+     @mcp.tool()
+     def retrieve_context(query: str, top_k: int = 5) -> dict[str, Any]:
+         return retrieve_context_tool(agent, query, top_k)
+ 
+     @mcp.tool()
+     def force_consolidation(episode_ids: list[str] | None = None) -> dict[str, Any]:
+         return force_consolidation_tool(agent, episode_ids)
+ 
+     @mcp.resource("memory://health")
+     def health() -> dict[str, Any]:
+-        return build_health_report(agent, worker)
++        try:
++            return build_health_report(agent, worker)
++        except Exception as exc:
++            return {"status": "error", "message": str(exc)}
+ 
+     return mcp
+ 
+ 
+ if __name__ == "__main__":
+     from src.config import Settings
+     import queue as _queue
+ 
+     settings = Settings()
+     shared_queue: "_queue.Queue" = _queue.Queue(maxsize=settings.queue_maxsize)
+diff --git a/tests/test_mcp_server.py b/tests/test_mcp_server.py
+index 80d99d4..0902e19 100644
+--- a/tests/test_mcp_server.py
++++ b/tests/test_mcp_server.py
+@@ -1,21 +1,24 @@
++import asyncio
+ import queue
+ 
+ from src.async_worker import AsyncMemoryWorker
+ from src.config import Settings
+ from src.mcp_server import (
+     add_memory,
+     build_health_report,
++    build_server,
+     force_consolidation_tool,
+     retrieve_context_tool,
+ )
+ from src.memory_agent import Neo4jMemoryAgent
++from tests.conftest import FakeDriver
+ 
+ 
+ def make_agent_and_worker(fake_driver):
+     settings = Settings(_env_file=None)
+     q = queue.Queue()
+     agent = Neo4jMemoryAgent(settings, q, driver=fake_driver)
+     worker = AsyncMemoryWorker(settings, q, driver=fake_driver)
+     return agent, worker
+ 
+ 
+@@ -60,10 +63,51 @@ def test_force_consolidation_tool_returns_summary(fake_driver):
+ 
+ def test_build_health_report_reports_neo4j_and_queue_state(fake_driver):
+     agent, worker = make_agent_and_worker(fake_driver)
+     worker.read_queue.put("placeholder")
+ 
+     report = build_health_report(agent, worker)
+ 
+     assert report["neo4j_connected"] is True
+     assert report["queue_depth"] == 1
+     assert report["dlq_count"] == 0
++
++
++def test_retrieve_context_tool_returns_error_status_on_backend_failure():
++    failing_driver = FakeDriver(run_side_effect=RuntimeError("neo4j down"))
++    agent, _ = make_agent_and_worker(failing_driver)
++
++    result = retrieve_context_tool(agent, "hi", top_k=3)
++
++    assert result["status"] == "error"
++    assert "message" in result
++
++
++def test_force_consolidation_tool_returns_error_status_on_backend_failure():
++    failing_driver = FakeDriver(run_side_effect=RuntimeError("neo4j down"))
++    agent, _ = make_agent_and_worker(failing_driver)
++
++    result = force_consolidation_tool(agent)
++
++    assert result["status"] == "error"
++    assert "message" in result
++
++
++def test_build_health_report_reports_neo4j_disconnected_on_backend_failure():
++    failing_driver = FakeDriver(run_side_effect=RuntimeError("neo4j down"))
++    agent, worker = make_agent_and_worker(failing_driver)
++
++    report = build_health_report(agent, worker)
++
++    assert report["neo4j_connected"] is False
++
++
++def test_build_server_registers_all_tools_and_health_resource(fake_driver):
++    agent, worker = make_agent_and_worker(fake_driver)
++
++    server = build_server(agent, worker)
++
++    tool_names = {t.name for t in asyncio.run(server.list_tools())}
++    resource_uris = {str(r.uri) for r in asyncio.run(server.list_resources())}
++
++    assert {"add_memory_tool", "retrieve_context", "force_consolidation"} <= tool_names
++    assert "memory://health" in resource_uris

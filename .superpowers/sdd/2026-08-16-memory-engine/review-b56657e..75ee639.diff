@@ -1,0 +1,39 @@
+# Review package: b56657e..75ee63905e5c40de5f520b575cb1df3b0c8cf2ab
+
+## Commits
+75ee639 fix: revert conftest.py to original FakeSession signature
+
+## Files changed
+ tests/conftest.py | 4 +---
+ 1 file changed, 1 insertion(+), 3 deletions(-)
+
+## Diff
+diff --git a/tests/conftest.py b/tests/conftest.py
+index 879c4ae..7ba505b 100644
+--- a/tests/conftest.py
++++ b/tests/conftest.py
+@@ -2,23 +2,21 @@ from unittest.mock import MagicMock
+ 
+ import pytest
+ 
+ 
+ class FakeSession:
+     def __init__(self, run_results=None, run_side_effect=None):
+         self.queries: list[tuple[str, dict]] = []
+         self._run_results = run_results or []
+         self._run_side_effect = run_side_effect
+ 
+-    def run(self, query, parameters=None, **kwargs):
+-        params = parameters or {}
+-        params.update(kwargs)
++    def run(self, query, **params):
+         self.queries.append((query, params))
+         if self._run_side_effect is not None:
+             effect = self._run_side_effect
+             if isinstance(effect, Exception):
+                 raise effect
+             if callable(effect):
+                 return effect(query, params)
+         result = MagicMock()
+         result.__iter__ = lambda self_: iter(self._run_results)
+         result.single = lambda: (self._run_results[0] if self._run_results else None)

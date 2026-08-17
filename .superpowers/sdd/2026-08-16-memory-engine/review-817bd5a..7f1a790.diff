@@ -1,0 +1,281 @@
+# Review package: 817bd5a..7f1a790b00338c5ae32226b129adaa87e98047fa
+
+## Commits
+7f1a790 feat: ingest OKF concepts and links into the memory graph
+
+## Files changed
+ src/okf_ingest.py        |  92 +++++++++++++++++++++++++++++++++++++
+ tests/test_okf_ingest.py | 116 ++++++++++++++++++++++++++++++++++++++++++++++-
+ 2 files changed, 207 insertions(+), 1 deletion(-)
+
+## Diff
+diff --git a/src/okf_ingest.py b/src/okf_ingest.py
+index 16158b0..ecf6461 100644
+--- a/src/okf_ingest.py
++++ b/src/okf_ingest.py
+@@ -1,18 +1,20 @@
+ from __future__ import annotations
+ 
++import re
+ from dataclasses import dataclass
+ from pathlib import Path
+ 
+ import yaml
+ 
+ RESERVED_FILENAMES = {"index.md", "log.md"}
++LINK_PATTERN = re.compile(r"\[[^\]]*\]\(([^)\s]+)\)")
+ 
+ 
+ @dataclass
+ class OkfConcept:
+     concept_id: str
+     frontmatter: dict
+     body: str
+     file_path: Path
+ 
+ 
+@@ -43,10 +45,100 @@ def parse_concept_file(path: Path, bundle_root: Path) -> OkfConcept | None:
+ def derive_trust_tier(frontmatter: dict) -> str:
+     verified = frontmatter.get("verified")
+     if not verified:
+         return "unverified"
+     entries = verified if isinstance(verified, list) else [verified]
+     for entry in entries:
+         by = entry.get("by", "") if isinstance(entry, dict) else ""
+         if by.startswith("human:"):
+             return "human-reviewed"
+     return "machine-confirmed"
++
++
++def extract_links(concept: OkfConcept, bundle_root: Path) -> list[str]:
++    targets: list[str] = []
++    for match in LINK_PATTERN.finditer(concept.body):
++        target = match.group(1)
++        if target.startswith(("http://", "https://")):
++            continue
++        if target.startswith("/"):
++            resolved = target.lstrip("/")
++        else:
++            resolved_path = (concept.file_path.parent / target).resolve()
++            resolved = str(resolved_path.relative_to(bundle_root.resolve())).replace("\\", "/")
++        if resolved.endswith(".md"):
++            resolved = resolved[: -len(".md")]
++        targets.append(resolved)
++    return targets
++
++
++def _stringify_date(value):
++    """YAML auto-parses bare ISO dates/timestamps into date/datetime objects;
++    normalize back to strings so downstream consumers get a consistent type."""
++    if hasattr(value, "isoformat"):
++        return value.isoformat()
++    return value
++
++
++def concept_to_properties(concept: OkfConcept) -> dict:
++    fm = concept.frontmatter
++    generated = fm.get("generated") or {}
++    return {
++        "id": concept.concept_id,
++        "name": fm.get("title", concept.concept_id),
++        "description": fm.get("description", ""),
++        "okf_type": fm.get("type"),
++        "okf_status": fm.get("status", "stable"),
++        "generated_by": generated.get("by"),
++        "generated_at": _stringify_date(generated.get("at")),
++        "verified_tier": derive_trust_tier(fm),
++        "stale_after": _stringify_date(fm.get("stale_after")),
++        "source": "okf",
++    }
++
++
++def ingest_bundle(bundle_path: Path, driver) -> dict:
++    bundle_root = bundle_path.resolve()
++    concept_files = walk_bundle(bundle_root)
++    concepts: dict[str, OkfConcept] = {}
++    skipped = 0
++    for file_path in concept_files:
++        concept = parse_concept_file(file_path, bundle_root)
++        if concept is None:
++            skipped += 1
++            continue
++        concepts[concept.concept_id] = concept
++
++    edges_created = 0
++    with driver.session() as session:
++        for concept in concepts.values():
++            session.run(
++                """
++                MERGE (c:Concept {id: $id})
++                SET c.name = $name, c.description = $description,
++                    c.okf_type = $okf_type, c.okf_status = $okf_status,
++                    c.generated_by = $generated_by, c.generated_at = $generated_at,
++                    c.verified_tier = $verified_tier, c.stale_after = $stale_after,
++                    c.source = $source
++                """,
++                **concept_to_properties(concept),
++            )
++        for concept in concepts.values():
++            for target_id in extract_links(concept, bundle_root):
++                result = session.run(
++                    """
++                    MATCH (a:Concept {id: $source_id}), (b:Concept {id: $target_id})
++                    MERGE (a)-[:RELATED_TO]->(b)
++                    RETURN count(*) AS created
++                    """,
++                    source_id=concept.concept_id,
++                    target_id=target_id,
++                )
++                row = result.single()
++                if row and row["created"] > 0:
++                    edges_created += 1
++
++    return {
++        "concepts_ingested": len(concepts),
++        "edges_created": edges_created,
++        "skipped": skipped,
++    }
+diff --git a/tests/test_okf_ingest.py b/tests/test_okf_ingest.py
+index d10f78a..8c8fdc0 100644
+--- a/tests/test_okf_ingest.py
++++ b/tests/test_okf_ingest.py
+@@ -1,13 +1,20 @@
+ from pathlib import Path
+ 
+-from src.okf_ingest import derive_trust_tier, parse_concept_file, walk_bundle
++from src.okf_ingest import (
++    concept_to_properties,
++    derive_trust_tier,
++    extract_links,
++    ingest_bundle,
++    parse_concept_file,
++    walk_bundle,
++)
+ 
+ 
+ def write(path: Path, content: str) -> None:
+     path.parent.mkdir(parents=True, exist_ok=True)
+     path.write_text(content, encoding="utf-8")
+ 
+ 
+ def test_walk_bundle_skips_reserved_filenames(tmp_path):
+     write(tmp_path / "index.md", "no frontmatter here")
+     write(tmp_path / "log.md", "# log")
+@@ -70,10 +77,117 @@ def test_derive_trust_tier_machine_confirmed_for_process_actor():
+ 
+ 
+ def test_derive_trust_tier_human_reviewed_when_any_human_verifier():
+     fm = {
+         "verified": [
+             {"by": "process:finance-nightly", "at": "2026-06-26T02:00:00Z"},
+             {"by": "human:ahormati", "at": "2026-06-25T09:00:00Z"},
+         ]
+     }
+     assert derive_trust_tier(fm) == "human-reviewed"
++
++
++def test_extract_links_resolves_absolute_and_relative_forms(tmp_path):
++    write(tmp_path / "tables" / "orders.md", "---\ntype: BigQuery Table\n---\nSee [customers](/tables/customers.md) and [x](./siblings.md).")
++    concept = parse_concept_file(tmp_path / "tables" / "orders.md", tmp_path)
++
++    links = extract_links(concept, tmp_path)
++
++    assert links == ["tables/customers", "tables/siblings"]
++
++
++def test_extract_links_ignores_external_urls(tmp_path):
++    write(tmp_path / "a.md", "---\ntype: Playbook\n---\nSee [external](https://example.com/doc).")
++    concept = parse_concept_file(tmp_path / "a.md", tmp_path)
++
++    assert extract_links(concept, tmp_path) == []
++
++
++def test_concept_to_properties_derives_okf_fields(tmp_path):
++    write(
++        tmp_path / "m.md",
++        "---\n"
++        "type: Metric\n"
++        "title: Revenue\n"
++        "description: Recognized revenue.\n"
++        "status: stable\n"
++        "stale_after: 2026-09-23\n"
++        "generated: { by: reference_agent/gemini-2.5-pro, at: 2026-06-20T22:53:05Z }\n"
++        "verified: { by: human:ahormati, at: 2026-06-25T09:00:00Z }\n"
++        "---\nbody",
++    )
++    concept = parse_concept_file(tmp_path / "m.md", tmp_path)
++
++    props = concept_to_properties(concept)
++
++    assert props["id"] == "m"
++    assert props["name"] == "Revenue"
++    assert props["okf_type"] == "Metric"
++    assert props["okf_status"] == "stable"
++    assert props["generated_by"] == "reference_agent/gemini-2.5-pro"
++    assert props["verified_tier"] == "human-reviewed"
++    assert props["stale_after"] == "2026-09-23"
++    assert props["source"] == "okf"
++
++
++def test_ingest_bundle_merges_concepts_and_creates_edges_for_existing_targets(tmp_path, fake_driver):
++    write(tmp_path / "a.md", "---\ntype: Metric\ntitle: A\n---\nSee [b](/b.md).")
++    write(tmp_path / "b.md", "---\ntype: Metric\ntitle: B\n---\nno links")
++
++    def side_effect(query, params):
++        from unittest.mock import MagicMock
++
++        result = MagicMock()
++        if "RETURN count" in query:
++            result.single.return_value = {"created": 1}
++        return result
++
++    fake_driver.session_obj._run_side_effect = side_effect
++
++    summary = ingest_bundle(tmp_path, fake_driver)
++
++    assert summary["concepts_ingested"] == 2
++    assert summary["edges_created"] == 1
++    assert summary["skipped"] == 0
++
++
++def test_ingest_bundle_sends_merge_queries_with_expected_params(tmp_path, fake_driver):
++    write(tmp_path / "a.md", "---\ntype: Metric\ntitle: A\n---\nSee [b](/b.md).")
++    write(tmp_path / "b.md", "---\ntype: Metric\ntitle: B\n---\nno links")
++
++    def side_effect(query, params):
++        from unittest.mock import MagicMock
++
++        result = MagicMock()
++        if "RETURN count" in query:
++            result.single.return_value = {"created": 1}
++        return result
++
++    fake_driver.session_obj._run_side_effect = side_effect
++
++    ingest_bundle(tmp_path, fake_driver)
++
++    queries = fake_driver.session_obj.queries
++    concept_queries = [(q, p) for q, p in queries if "MERGE (c:Concept" in q]
++    assert len(concept_queries) == 2
++
++    a_params = next(p for q, p in concept_queries if p["id"] == "a")
++    assert a_params["name"] == "A"
++    assert a_params["okf_type"] == "Metric"
++    assert a_params["okf_status"] == "stable"
++    assert a_params["source"] == "okf"
++
++    edge_queries = [(q, p) for q, p in queries if "RELATED_TO" in q]
++    assert len(edge_queries) == 1
++    edge_query, edge_params = edge_queries[0]
++    assert "MATCH (a:Concept {id: $source_id}), (b:Concept {id: $target_id})" in edge_query
++    assert edge_params == {"source_id": "a", "target_id": "b"}
++
++
++def test_ingest_bundle_skips_broken_links_without_error(tmp_path, fake_driver):
++    write(tmp_path / "a.md", "---\ntype: Metric\ntitle: A\n---\nSee [missing](/nope.md).")
++
++    summary = ingest_bundle(tmp_path, fake_driver)
++
++    assert summary["concepts_ingested"] == 1
++    assert summary["edges_created"] == 0
++    assert summary["skipped"] == 0

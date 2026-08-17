@@ -1,0 +1,109 @@
+# Review package: 7f30ce03f39d3f855e8a80c5acbb248f520c89f2..13fce4b88b94fb32d5df5845e98f5b5f75a5b72b
+
+## Commits
+13fce4b feat: add hybrid retrieve_context (salience + PageRank)
+
+## Files changed
+ src/memory_agent.py        | 18 ++++++++++++++++++
+ tests/conftest.py          |  4 +++-
+ tests/test_memory_agent.py | 20 ++++++++++++++++++++
+ 3 files changed, 41 insertions(+), 1 deletion(-)
+
+## Diff
+diff --git a/src/memory_agent.py b/src/memory_agent.py
+index 45985c5..05fc023 100644
+--- a/src/memory_agent.py
++++ b/src/memory_agent.py
+@@ -57,10 +57,28 @@ class Neo4jMemoryAgent:
+         episode_id = f"ep-{time.time_ns()}"
+         episode = Episode(
+             id=episode_id,
+             content=content,
+             timestamp=datetime.now(timezone.utc).isoformat(),
+             s0=self.settings.salience_s0,
+             concepts=concepts or [],
+         )
+         self.write_queue.put_nowait(episode)
+         return episode_id
++
++    def retrieve_context(self, query: str, top_k: int = 5) -> list[dict[str, Any]]:
++        cypher = """
++        CALL db.index.fulltext.queryNodes('episode_content', $query) YIELD node AS e
++        OPTIONAL MATCH (e)-[:RELATES_TO]->(c:Concept)
++        WITH e, coalesce(max(c.globalRelevance), 0.0) AS relevance
++        WITH e, relevance,
++             e.s0 * exp(-$decay_lambda * ((datetime().epochSeconds - datetime(e.timestamp).epochSeconds) / 3600.0)) AS salience
++        RETURN e.id AS id, e.content AS content, e.timestamp AS timestamp,
++               salience + relevance AS score
++        ORDER BY score DESC
++        LIMIT $top_k
++        """
++        with self._driver.session() as session:
++            result = session.run(
++                cypher, parameters={"query": query, "decay_lambda": self.settings.salience_lambda, "top_k": top_k}
++            )
++            return [dict(record) for record in result]
+diff --git a/tests/conftest.py b/tests/conftest.py
+index 7ba505b..879c4ae 100644
+--- a/tests/conftest.py
++++ b/tests/conftest.py
+@@ -2,21 +2,23 @@ from unittest.mock import MagicMock
+ 
+ import pytest
+ 
+ 
+ class FakeSession:
+     def __init__(self, run_results=None, run_side_effect=None):
+         self.queries: list[tuple[str, dict]] = []
+         self._run_results = run_results or []
+         self._run_side_effect = run_side_effect
+ 
+-    def run(self, query, **params):
++    def run(self, query, parameters=None, **kwargs):
++        params = parameters or {}
++        params.update(kwargs)
+         self.queries.append((query, params))
+         if self._run_side_effect is not None:
+             effect = self._run_side_effect
+             if isinstance(effect, Exception):
+                 raise effect
+             if callable(effect):
+                 return effect(query, params)
+         result = MagicMock()
+         result.__iter__ = lambda self_: iter(self._run_results)
+         result.single = lambda: (self._run_results[0] if self._run_results else None)
+diff --git a/tests/test_memory_agent.py b/tests/test_memory_agent.py
+index e7cacb2..55b64e7 100644
+--- a/tests/test_memory_agent.py
++++ b/tests/test_memory_agent.py
+@@ -44,10 +44,30 @@ def test_add_episode_async_is_non_blocking(fake_driver):
+ 
+     assert elapsed_ms < 1.0
+ 
+ 
+ def test_add_episode_async_rejects_empty_content(fake_driver):
+     settings = Settings(_env_file=None)
+     agent = Neo4jMemoryAgent(settings, queue.Queue(), driver=fake_driver)
+ 
+     with pytest.raises(ValueError):
+         agent.add_episode_async("   ")
++
++
++def test_retrieve_context_runs_hybrid_query_and_parses_results(fake_driver):
++    fake_driver.session_obj._run_results = [
++        {"id": "ep-1", "content": "matched episode", "timestamp": "2026-08-16T00:00:00+00:00", "score": 1.23}
++    ]
++    settings = Settings(_env_file=None)
++    agent = Neo4jMemoryAgent(settings, queue.Queue(), driver=fake_driver)
++
++    results = agent.retrieve_context("matched", top_k=5)
++
++    assert results == [
++        {"id": "ep-1", "content": "matched episode", "timestamp": "2026-08-16T00:00:00+00:00", "score": 1.23}
++    ]
++    query_text, params = fake_driver.session_obj.queries[-1]
++    assert "db.index.fulltext.queryNodes" in query_text
++    assert "coalesce" in query_text
++    assert params["query"] == "matched"
++    assert params["top_k"] == 5
++    assert params["decay_lambda"] == settings.salience_lambda

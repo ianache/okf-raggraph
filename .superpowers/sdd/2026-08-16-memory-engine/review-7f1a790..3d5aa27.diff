@@ -1,0 +1,36 @@
+# Review package: 7f1a790..3d5aa2783a6dde6843322e63046c088aaa973cfd
+
+## Commits
+3d5aa27 test: verify ingest_bundle counts skipped malformed files
+
+## Files changed
+ tests/test_okf_ingest.py | 11 +++++++++++
+ 1 file changed, 11 insertions(+)
+
+## Diff
+diff --git a/tests/test_okf_ingest.py b/tests/test_okf_ingest.py
+index 8c8fdc0..a71c683 100644
+--- a/tests/test_okf_ingest.py
++++ b/tests/test_okf_ingest.py
+@@ -184,10 +184,21 @@ def test_ingest_bundle_sends_merge_queries_with_expected_params(tmp_path, fake_d
+ 
+ 
+ def test_ingest_bundle_skips_broken_links_without_error(tmp_path, fake_driver):
+     write(tmp_path / "a.md", "---\ntype: Metric\ntitle: A\n---\nSee [missing](/nope.md).")
+ 
+     summary = ingest_bundle(tmp_path, fake_driver)
+ 
+     assert summary["concepts_ingested"] == 1
+     assert summary["edges_created"] == 0
+     assert summary["skipped"] == 0
++
++
++def test_ingest_bundle_counts_skipped_for_malformed_files(tmp_path, fake_driver):
++    write(tmp_path / "good.md", "---\ntype: Metric\ntitle: Good\n---\nbody")
++    write(tmp_path / "malformed.md", '---\ntitle: "unterminated quote\n---\nbody')
++
++    summary = ingest_bundle(tmp_path, fake_driver)
++
++    assert summary["concepts_ingested"] == 1
++    assert summary["skipped"] == 1
++    assert summary["edges_created"] == 0

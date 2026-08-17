@@ -1,0 +1,102 @@
+# Review package: 9645405..2b9626c12d6874bba38ebf4dae7684c9adc7e314
+
+## Commits
+2b9626c feat: refresh GDS PageRank after each successful batch commit
+
+## Files changed
+ src/async_worker.py        | 16 +++++++++++++++-
+ tests/test_async_worker.py | 24 ++++++++++++++++++++++++
+ 2 files changed, 39 insertions(+), 1 deletion(-)
+
+## Diff
+diff --git a/src/async_worker.py b/src/async_worker.py
+index 1b99c9e..e97b7bc 100644
+--- a/src/async_worker.py
++++ b/src/async_worker.py
+@@ -56,21 +56,22 @@ class AsyncMemoryWorker:
+             remaining = deadline - time.monotonic()
+             if remaining <= 0:
+                 break
+             try:
+                 batch.append(self.read_queue.get(timeout=remaining))
+             except queue.Empty:
+                 break
+         return batch
+ 
+     def _process_batch(self, batch: list[Episode]) -> None:
+-        self.execute_batch_with_backoff(batch)
++        if self.execute_batch_with_backoff(batch):
++            self.refresh_pagerank()
+ 
+     def _write_batch(self, batch: list[Episode]) -> None:
+         records = [
+             {
+                 "id": ep.id,
+                 "content": ep.content,
+                 "timestamp": ep.timestamp,
+                 "s0": ep.s0,
+                 "concepts": ep.concepts,
+             }
+@@ -116,10 +117,23 @@ class AsyncMemoryWorker:
+                         {
+                             "id": ep.id,
+                             "content": ep.content,
+                             "timestamp": ep.timestamp,
+                             "s0": ep.s0,
+                             "concepts": ep.concepts,
+                         }
+                     )
+                     + "\n"
+                 )
++
++    def refresh_pagerank(self) -> None:
++        rel_type = self.settings.pagerank_relationship_type
++        with self._driver.session() as session:
++            session.run("CALL gds.graph.drop('concept-graph', false)")
++            session.run(
++                "CALL gds.graph.project('concept-graph', 'Concept', $rel_type)",
++                rel_type=rel_type,
++            )
++            session.run(
++                "CALL gds.pageRank.write('concept-graph', {writeProperty: 'globalRelevance'})"
++            )
++            session.run("CALL gds.graph.drop('concept-graph')")
+diff --git a/tests/test_async_worker.py b/tests/test_async_worker.py
+index 719c4ab..78d8950 100644
+--- a/tests/test_async_worker.py
++++ b/tests/test_async_worker.py
+@@ -72,10 +72,34 @@ def test_execute_batch_with_backoff_exhausts_retries_and_writes_dlq(tmp_path, mo
+ 
+     worker = AsyncMemoryWorker(settings, queue.Queue(), driver=AlwaysFailDriver())
+ 
+     result = worker.execute_batch_with_backoff([make_episode(1)])
+ 
+     assert result is False
+     assert len(sleeps) == settings.retry_max_attempts - 1
+     dlq_lines = Path(settings.dlq_path).read_text(encoding="utf-8").splitlines()
+     assert len(dlq_lines) == 1
+     assert json.loads(dlq_lines[0])["id"] == "ep-1"
++
++
++def test_refresh_pagerank_projects_writes_and_drops_graph(fake_driver):
++    settings = Settings(_env_file=None)
++    worker = AsyncMemoryWorker(settings, queue.Queue(), driver=fake_driver)
++
++    worker.refresh_pagerank()
++
++    queries = [q for q, _ in fake_driver.session_obj.queries]
++    assert any("gds.graph.drop" in q for q in queries)
++    assert any("gds.graph.project" in q for q in queries)
++    assert any("gds.pageRank.write" in q for q in queries)
++
++
++def test_process_batch_refreshes_pagerank_only_on_success(fake_driver, monkeypatch):
++    monkeypatch.setattr("time.sleep", lambda _: None)
++    settings = Settings(_env_file=None)
++    worker = AsyncMemoryWorker(settings, queue.Queue(), driver=fake_driver)
++    calls = []
++    worker.refresh_pagerank = lambda: calls.append("refreshed")
++
++    worker._process_batch([make_episode(1)])
++
++    assert calls == ["refreshed"]

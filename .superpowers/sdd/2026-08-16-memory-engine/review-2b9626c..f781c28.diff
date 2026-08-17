@@ -1,0 +1,52 @@
+# Review package: 2b9626c..f781c28bec9f3850a657344f0107b600820f1842
+
+## Commits
+f781c28 test: verify refresh_pagerank is not called on DLQ fallback
+
+## Files changed
+ tests/test_async_worker.py | 27 +++++++++++++++++++++++++++
+ 1 file changed, 27 insertions(+)
+
+## Diff
+diff --git a/tests/test_async_worker.py b/tests/test_async_worker.py
+index 78d8950..4f6ff28 100644
+--- a/tests/test_async_worker.py
++++ b/tests/test_async_worker.py
+@@ -96,10 +96,37 @@ def test_refresh_pagerank_projects_writes_and_drops_graph(fake_driver):
+ def test_process_batch_refreshes_pagerank_only_on_success(fake_driver, monkeypatch):
+     monkeypatch.setattr("time.sleep", lambda _: None)
+     settings = Settings(_env_file=None)
+     worker = AsyncMemoryWorker(settings, queue.Queue(), driver=fake_driver)
+     calls = []
+     worker.refresh_pagerank = lambda: calls.append("refreshed")
+ 
+     worker._process_batch([make_episode(1)])
+ 
+     assert calls == ["refreshed"]
++
++
++def test_process_batch_does_not_refresh_pagerank_on_dlq_fallback(tmp_path, monkeypatch):
++    monkeypatch.setattr("time.sleep", lambda _: None)
++    settings = Settings(_env_file=None, dlq_path=str(tmp_path / "dlq.jsonl"), retry_base_delay=0.01)
++
++    class AlwaysFailDriver:
++        class _Session:
++            def run(self, *a, **k):
++                raise RuntimeError("neo4j down")
++
++            def __enter__(self):
++                return self
++
++            def __exit__(self, *a):
++                return False
++
++        def session(self):
++            return self._Session()
++
++    worker = AsyncMemoryWorker(settings, queue.Queue(), driver=AlwaysFailDriver())
++    calls = []
++    worker.refresh_pagerank = lambda: calls.append("refreshed")
++
++    worker._process_batch([make_episode(1)])
++
++    assert calls == []
