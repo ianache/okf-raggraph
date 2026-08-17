@@ -71,3 +71,40 @@ def test_retrieve_context_runs_hybrid_query_and_parses_results(fake_driver):
     assert params["search_query"] == "matched"
     assert params["top_k"] == 5
     assert params["decay_lambda"] == settings.salience_lambda
+
+
+def test_consolidate_creates_concepts_from_ollama_response(fake_driver, monkeypatch):
+    settings = Settings(_env_file=None)
+    fake_driver.session_obj._run_results = [
+        {"id": "ep-1", "content": "the sky is blue", "timestamp": "2026-08-16T00:00:00+00:00"}
+    ]
+    agent = Neo4jMemoryAgent(settings, queue.Queue(), driver=fake_driver)
+
+    class FakeOllamaClient:
+        def __init__(self, host):
+            self.host = host
+
+        def chat(self, model, messages):
+            return {
+                "message": {
+                    "content": '[{"name": "sky-color", "description": "The sky appears blue."}]'
+                }
+            }
+
+    monkeypatch.setattr("src.memory_agent.Client", FakeOllamaClient)
+
+    summary = agent.consolidate()
+
+    assert summary == {"concepts_created": 1}
+    merge_queries = [q for q, p in fake_driver.session_obj.queries if "MERGE (c:Concept" in q]
+    assert merge_queries
+
+
+def test_consolidate_returns_zero_when_no_episodes(fake_driver):
+    settings = Settings(_env_file=None)
+    fake_driver.session_obj._run_results = []
+    agent = Neo4jMemoryAgent(settings, queue.Queue(), driver=fake_driver)
+
+    summary = agent.consolidate()
+
+    assert summary == {"concepts_created": 0}

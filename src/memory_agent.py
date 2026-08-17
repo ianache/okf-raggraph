@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import time
 import queue
 from dataclasses import dataclass, field
@@ -9,6 +10,9 @@ from typing import Any
 from neo4j import GraphDatabase
 
 from src.config import Settings
+
+# Client will be imported lazily or replaced by monkeypatch in tests
+Client = None
 
 
 @dataclass
@@ -82,3 +86,63 @@ class Neo4jMemoryAgent:
                 cypher, search_query=query, decay_lambda=self.settings.salience_lambda, top_k=top_k
             )
             return [dict(record) for record in result]
+
+    def consolidate(self, episode_ids: list[str] | None = None) -> dict[str, int]:
+        episodes = self._fetch_episodes(episode_ids)
+        if not episodes:
+            return {"concepts_created": 0}
+        concepts = self._ollama_abstract(episodes)
+        self._write_concepts(concepts)
+        return {"concepts_created": len(concepts)}
+
+    def _fetch_episodes(self, episode_ids: list[str] | None) -> list[dict[str, Any]]:
+        if episode_ids:
+            cypher = "MATCH (e:Episode) WHERE e.id IN $ids RETURN e.id AS id, e.content AS content, e.timestamp AS timestamp"
+            params = {"ids": episode_ids}
+        else:
+            cypher = "MATCH (e:Episode) RETURN e.id AS id, e.content AS content, e.timestamp AS timestamp ORDER BY e.timestamp DESC LIMIT 50"
+            params = {}
+        with self._driver.session() as session:
+            result = session.run(cypher, **params)
+            return [dict(record) for record in result]
+
+    def _ollama_abstract(self, episodes: list[dict[str, Any]]) -> list[dict[str, str]]:
+        # Get Client from module globals (allows monkeypatch to work)
+        client_class = globals().get("Client")
+        if client_class is None:
+            from ollama import Client as OllamaClient
+            client_class = OllamaClient
+
+        client = client_class(host=self.settings.ollama_host)
+        episode_lines = "\n".join(f"- {ep['content']}" for ep in episodes)
+        prompt = (
+            "Abstract the following episodic events into a JSON array of semantic "
+            "concepts. Each item must be an object with exactly the keys "
+            '"name" and "description". Respond with ONLY the JSON array, no prose.\n\n'
+            f"Events:\n{episode_lines}"
+        )
+        response = client.chat(
+            model=self.settings.ollama_model,
+            messages=[{"role": "user", "content": prompt}],
+        )
+        raw = response["message"]["content"]
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError:
+            return []
+        if not isinstance(parsed, list):
+            return []
+        return [item for item in parsed if isinstance(item, dict) and item.get("name")]
+
+    def _write_concepts(self, concepts: list[dict[str, str]]) -> None:
+        with self._driver.session() as session:
+            for concept in concepts:
+                session.run(
+                    """
+                    MERGE (c:Concept {id: $id})
+                    SET c.name = $name, c.description = $description
+                    """,
+                    id=concept["name"],
+                    name=concept["name"],
+                    description=concept.get("description", ""),
+                )
