@@ -1,4 +1,8 @@
+import json
 import queue
+
+import pytest
+from pathlib import Path
 
 from src.async_worker import AsyncMemoryWorker
 from src.config import Settings
@@ -34,3 +38,44 @@ def test_write_batch_sends_unwind_merge_query(fake_driver):
     assert "MERGE (e:Episode {id: rec.id})" in query_text
     assert len(params["records"]) == 2
     assert params["records"][0]["id"] == "ep-1"
+
+
+def test_execute_batch_with_backoff_succeeds_first_try(fake_driver, monkeypatch):
+    monkeypatch.setattr("time.sleep", lambda _: None)
+    settings = Settings(_env_file=None)
+    worker = AsyncMemoryWorker(settings, queue.Queue(), driver=fake_driver)
+
+    result = worker.execute_batch_with_backoff([make_episode(1)])
+
+    assert result is True
+    assert len(fake_driver.session_obj.queries) == 1
+
+
+def test_execute_batch_with_backoff_exhausts_retries_and_writes_dlq(tmp_path, monkeypatch):
+    sleeps = []
+    monkeypatch.setattr("time.sleep", lambda s: sleeps.append(s))
+    settings = Settings(_env_file=None, dlq_path=str(tmp_path / "dlq.jsonl"), retry_base_delay=0.01)
+
+    class AlwaysFailDriver:
+        class _Session:
+            def run(self, *a, **k):
+                raise RuntimeError("neo4j down")
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        def session(self):
+            return self._Session()
+
+    worker = AsyncMemoryWorker(settings, queue.Queue(), driver=AlwaysFailDriver())
+
+    result = worker.execute_batch_with_backoff([make_episode(1)])
+
+    assert result is False
+    assert len(sleeps) == settings.retry_max_attempts - 1
+    dlq_lines = Path(settings.dlq_path).read_text(encoding="utf-8").splitlines()
+    assert len(dlq_lines) == 1
+    assert json.loads(dlq_lines[0])["id"] == "ep-1"
