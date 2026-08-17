@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import re
+import subprocess
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import urlparse
 
 import yaml
 
@@ -142,3 +144,27 @@ def ingest_bundle(bundle_path: Path, driver) -> dict:
         "edges_created": edges_created,
         "skipped": skipped,
     }
+
+
+def is_git_url(source: str) -> bool:
+    if source.endswith(".git"):
+        return True
+    parsed = urlparse(source)
+    return parsed.scheme in ("http", "https", "git", "ssh")
+
+
+def resolve_bundle_path(source: str, cache_dir: Path, ref: str | None = None) -> Path:
+    if not is_git_url(source):
+        return Path(source)
+    repo_name = Path(urlparse(source).path).stem or "bundle"
+    if not repo_name or repo_name == ".":
+        repo_name = source.rstrip("/").rsplit("/", 1)[-1].removesuffix(".git")
+    target = cache_dir / repo_name
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    if target.exists():
+        subprocess.run(["git", "-C", str(target), "fetch", "--all"], check=True)
+    else:
+        subprocess.run(["git", "clone", source, str(target)], check=True)
+    if ref:
+        subprocess.run(["git", "-C", str(target), "checkout", ref], check=True)
+    return target

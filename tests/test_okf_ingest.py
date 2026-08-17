@@ -202,3 +202,38 @@ def test_ingest_bundle_counts_skipped_for_malformed_files(tmp_path, fake_driver)
     assert summary["concepts_ingested"] == 1
     assert summary["skipped"] == 1
     assert summary["edges_created"] == 0
+
+
+from unittest.mock import call
+
+from src.okf_ingest import is_git_url, resolve_bundle_path
+
+
+def test_is_git_url_detects_https_and_git_suffix():
+    assert is_git_url("https://github.com/acme/bundle.git") is True
+    assert is_git_url("git@github.com:acme/bundle.git") is True
+    assert is_git_url("/local/path/to/bundle") is False
+
+
+def test_resolve_bundle_path_returns_local_path_unchanged(tmp_path):
+    local = tmp_path / "bundle"
+    local.mkdir()
+
+    resolved = resolve_bundle_path(str(local), tmp_path / "cache")
+
+    assert resolved == local
+
+
+def test_resolve_bundle_path_clones_git_url(tmp_path, monkeypatch):
+    calls = []
+    monkeypatch.setattr(
+        "src.okf_ingest.subprocess.run",
+        lambda args, **kwargs: calls.append(args),
+    )
+    cache_dir = tmp_path / "cache"
+
+    resolved = resolve_bundle_path("https://github.com/acme/bundle.git", cache_dir, ref="v1.0")
+
+    assert resolved == cache_dir / "bundle"
+    assert calls[0][:2] == ["git", "clone"]
+    assert calls[-1] == ["git", "-C", str(resolved), "checkout", "v1.0"]
