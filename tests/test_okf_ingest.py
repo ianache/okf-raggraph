@@ -191,3 +191,14 @@ def test_ingest_bundle_skips_broken_links_without_error(tmp_path, fake_driver):
     assert summary["concepts_ingested"] == 1
     assert summary["edges_created"] == 0
     assert summary["skipped"] == 0
+
+
+def test_ingest_bundle_counts_skipped_for_malformed_files(tmp_path, fake_driver):
+    write(tmp_path / "good.md", "---\ntype: Metric\ntitle: Good\n---\nbody")
+    write(tmp_path / "malformed.md", '---\ntitle: "unterminated quote\n---\nbody')
+
+    summary = ingest_bundle(tmp_path, fake_driver)
+
+    assert summary["concepts_ingested"] == 1
+    assert summary["skipped"] == 1
+    assert summary["edges_created"] == 0
