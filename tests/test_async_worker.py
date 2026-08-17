@@ -79,3 +79,27 @@ def test_execute_batch_with_backoff_exhausts_retries_and_writes_dlq(tmp_path, mo
     dlq_lines = Path(settings.dlq_path).read_text(encoding="utf-8").splitlines()
     assert len(dlq_lines) == 1
     assert json.loads(dlq_lines[0])["id"] == "ep-1"
+
+
+def test_refresh_pagerank_projects_writes_and_drops_graph(fake_driver):
+    settings = Settings(_env_file=None)
+    worker = AsyncMemoryWorker(settings, queue.Queue(), driver=fake_driver)
+
+    worker.refresh_pagerank()
+
+    queries = [q for q, _ in fake_driver.session_obj.queries]
+    assert any("gds.graph.drop" in q for q in queries)
+    assert any("gds.graph.project" in q for q in queries)
+    assert any("gds.pageRank.write" in q for q in queries)
+
+
+def test_process_batch_refreshes_pagerank_only_on_success(fake_driver, monkeypatch):
+    monkeypatch.setattr("time.sleep", lambda _: None)
+    settings = Settings(_env_file=None)
+    worker = AsyncMemoryWorker(settings, queue.Queue(), driver=fake_driver)
+    calls = []
+    worker.refresh_pagerank = lambda: calls.append("refreshed")
+
+    worker._process_batch([make_episode(1)])
+
+    assert calls == ["refreshed"]

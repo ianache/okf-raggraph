@@ -63,7 +63,8 @@ class AsyncMemoryWorker:
         return batch
 
     def _process_batch(self, batch: list[Episode]) -> None:
-        self.execute_batch_with_backoff(batch)
+        if self.execute_batch_with_backoff(batch):
+            self.refresh_pagerank()
 
     def _write_batch(self, batch: list[Episode]) -> None:
         records = [
@@ -123,3 +124,16 @@ class AsyncMemoryWorker:
                     )
                     + "\n"
                 )
+
+    def refresh_pagerank(self) -> None:
+        rel_type = self.settings.pagerank_relationship_type
+        with self._driver.session() as session:
+            session.run("CALL gds.graph.drop('concept-graph', false)")
+            session.run(
+                "CALL gds.graph.project('concept-graph', 'Concept', $rel_type)",
+                rel_type=rel_type,
+            )
+            session.run(
+                "CALL gds.pageRank.write('concept-graph', {writeProperty: 'globalRelevance'})"
+            )
+            session.run("CALL gds.graph.drop('concept-graph')")
